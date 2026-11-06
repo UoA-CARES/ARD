@@ -72,6 +72,7 @@ class RewardRecord:
     reward_method: Optional[str] = None  # extracted _get_rewards source
     gen_error: Optional[str] = None      # why generation failed, if it did
     vlm_error: Optional[str] = None      # why VLM feedback failed, if it did
+    video_error: Optional[str] = None    # why video recording failed, if it did
 
     # --- dispatch / evaluation (local runner / hpc scheduler) ---------------
     status: str = STATUS_PENDING
@@ -84,6 +85,7 @@ class RewardRecord:
     summary_path: Optional[str] = None   # human-readable scalar summary
     checkpoint_path: Optional[str] = None  # saved policy checkpoint (rl_games .pth)
     video_paths: Optional[list[str]] = None # path to the recorded videos (play.py output)
+    video_attempts: int = 0              # play.py recording attempts (capped, survives resume)
 
     # --- judgement (fitness scorer) -----------------------------------------
     fitness: float = field(default_factory=lambda: float("-inf"))
@@ -105,12 +107,30 @@ class RewardRecord:
         """True if the job trained and produced a fitness we can score."""
         return self.status == "succeeded" and self.tb_path is not None
 
+    @property
+    def videos_done(self) -> bool:
+        """True if the job produced playable videos (play.py output)."""
+        return bool(self.video_paths) and all(os.path.exists(p) for p in self.video_paths)
+
+    @property
+    def vlm_done(self) -> bool:
+        """True if the job produced VLM feedback (VLM  feedback text is not empty)."""
+        return self.vlm_score is not None and self.vlm_response is not None
+
     def to_dict(self) -> Dict:
         """JSON-safe dict (non-finite fitness becomes null)."""
         d = asdict(self)
         if not isfinite(self.fitness):
             d["fitness"] = None
         return d
+
+    @classmethod
+    def from_dict(cls, d: Dict) -> "RewardRecord":
+        """Rebuild a record from :meth:`to_dict` output (null fitness -> -inf)."""
+        d = dict(d)
+        if d.get("fitness") is None:
+            d["fitness"] = float("-inf")
+        return cls(**d)
 
     def __repr__(self):
         fit = f"{self.fitness:.4f}" if isfinite(self.fitness) else "n/a"
@@ -181,7 +201,22 @@ class RewardHistory:
         with self._lock:
             payload = [r.to_dict() for r in self._records]
         os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
-        with open(path, "w") as fh:
+        # Write to a temp file, then rename: a crash mid-write must not leave a
+        # half-written history, because this file is what --resume reads.
+        tmp_path = path + ".tmp"
+        with open(tmp_path, "w") as fh:
             json.dump(payload, fh, indent=2)
+        os.replace(tmp_path, path)
         logger.info(f"Reward history written to {path} ({len(payload)} records)")
         return path
+
+    def load_json(self, path: Optional[str] = None) -> int:
+        """Replace the in-memory records with those saved at ``path``. Returns count."""
+        if path is None:
+            path = os.path.join(self.output_dir, "reward_history.json")
+        with open(path) as fh:
+            payload = json.load(fh)
+        records = [RewardRecord.from_dict(d) for d in payload]
+        with self._lock:
+            self._records = records
+        return len(records)
