@@ -110,7 +110,7 @@ class FitnessScorer:
     def select_best_vlm(records: List, margin: float):
         """Select the best candidate based on a combination of VLM score and fitness score, with a margin for the fitness
         
-        1. Gate candidates based on fitness score: only consider candidates whose fitness is within (1-margin) of the best fitness score.
+        1. Gate candidates based on spread of fitness score: only consider candidates whose fitness is within (1-margin) of the fitness spread.
         2. Among the gated candidates, select the one with the highest VLM score.
         3. If there are multiple candidates with the same highest VLM score, select the one with the highest fitness score among them.
         4. Return the selected candidate.
