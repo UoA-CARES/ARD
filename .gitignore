@@ -210,6 +210,11 @@ __marimo__/
 runs
 *.zip
 
+/scripts/
+
 CLAUDE.md
+
+# Experiments
 test_eval.py
 run_seeds.py
+
