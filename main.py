@@ -33,7 +33,6 @@ from tqdm import tqdm
 from src.refinement.llm_agent import EurekaAgent
 from src.evaluation import RewardEvaluator, FitnessScorer
 from src.reward_history import RewardHistory, STATUS_GENERATED, STATUS_GEN_FAILED
-from src.vlm import VLM
 
 from src.run_state import save_state, load_state
 
@@ -123,6 +122,9 @@ def get_vlm_feedback(evaluator, record, task_cfg, refine_cfg, save=None) -> Opti
     Returns:
         The feedback dictionary from the VLM module, or None if feedback is not available.
     """
+
+    from src.vlm import VLM
+
     # Check if the candidate has a valid summary path for feedback
     if not record.summary_path or not os.path.exists(record.summary_path):
         logger.warning("Best candidate's summary path is not available for VLM feedback.")
@@ -138,8 +140,6 @@ def get_vlm_feedback(evaluator, record, task_cfg, refine_cfg, save=None) -> Opti
     # Get the requested camera angle
     camera_angle = agent_config.get("camera_angle", 0)
     target_suffix = f"camera_{camera_angle}.mp4"
-
-    max_video_attempts = int(agent_config.get("max_video_attempts", 2))
 
     max_video_attempts = int(agent_config.get("max_video_attempts", 2))
 
@@ -228,6 +228,12 @@ def run_refinement(settings, task_cfg, refine_cfg, resume_dir=None):
     base_seed = int(refine_cfg.get("base_seed", 0))
     max_workers = min(agent.samples, int(refine_cfg.get("max_workers", agent.samples)))
     warm_start = bool(refine_cfg.get("warm_start", False))
+    # vlm_feedback (VLM-aware selection + feedback) needs VLM scores, so it
+    # always turns on recording + scoring; record_and_score_videos alone only
+    # records and scores, without changing selection or feedback.
+    vlm_feedback = bool(refine_cfg.get("vlm_feedback", False))
+    record_and_score = vlm_feedback or bool(refine_cfg.get("record_and_score_videos", False))
+    logger.info(f"vlm_feedback={vlm_feedback} record_and_score_videos={record_and_score}")
 
     # Checkpoint of the previous iteration's best candidate; None means cold
     # start (always true for iteration 1, since there is no previous best yet).
@@ -336,8 +342,10 @@ def run_refinement(settings, task_cfg, refine_cfg, resume_dir=None):
             checkpoint_path=warm_start_checkpoint if warm_start else None,
         )
 
-        # VLM call on every candidate
-        for record in run_records:
+        # Record + VLM-score every candidate (only if record_and_score_videos, which
+        # vlm_feedback implies). Off by default: needs local docker + GPU and makes
+        # one paid VLM call per candidate.
+        for record in (run_records if record_and_score else []):
             if record.vlm_done:
                 continue  # Resume: VLM feedback already exists for this candidate
             vlm_feedback = get_vlm_feedback(
@@ -474,8 +482,13 @@ def main():
                         help="Resume each iteration from the previous iteration's "
                              "de-noised winner instead of random weights (default: "
                              "false, or refineconfig.yaml's warm_start).")
-    parser.add_argument("--vlm", action="store_true", 
-                        help="Use VLM for refinement")
+    parser.add_argument("--vlm", action="store_true",
+                        help="Use VLM scores for candidate selection and add the VLM "
+                             "critique to the LLM feedback. Implies --record-and-score.")
+    parser.add_argument("--record-and-score", action="store_true",
+                        help="Record a play.py rollout of every candidate and score it "
+                             "with the VLM (needs local docker + GPU; one VLM call per "
+                             "candidate). Does not change selection or feedback.")
     parser.add_argument("--resume", type=str, default=None, metavar="RUN_DIR",
                         help="Continue an interrupted refinement run stored in RUN_DIR "
                              "(e.g. runs/<task>/<timestamp>). Finished candidates are "
@@ -495,6 +508,8 @@ def main():
             refine_cfg["warm_start"] = True
         if args.vlm:
             refine_cfg["vlm_feedback"] = True
+        if args.record_and_score or args.vlm:
+            refine_cfg["record_and_score_videos"] = True
         run_refinement(settings, task_cfg, refine_cfg, resume_dir=args.resume)
     else:
         parser.print_help()

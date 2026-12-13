@@ -82,7 +82,7 @@ def write_seed_configs(settings, refine_cfg, seed, sweep_dir):
     return settings_path, refine_path
 
 
-def run_one(task, settings_path, refine_path, log_path, vlm):
+def run_one(task, settings_path, refine_path, log_path, vlm, record_and_score=False):
     """Run main.py --refine for one seed, teeing its output to log_path."""
     cmd = [
         sys.executable, "-u", "main.py", "--refine",
@@ -92,6 +92,8 @@ def run_one(task, settings_path, refine_path, log_path, vlm):
     ]
     if vlm:
         cmd.append("--vlm")
+    if record_and_score:
+        cmd.append("--record-and-score")
     logger.info(f"$ {' '.join(cmd)}")
     with open(log_path, "w") as log:
         proc = subprocess.Popen(
@@ -124,7 +126,9 @@ def main():
     parser.add_argument("--stop-on-error", action="store_true",
                         help="stop the sweep if a seed fails (default: carry on)")
     parser.add_argument("--vlm", action="store_true",
-                        help="Enable VLM feedback for this sweep")
+                        help="Enable VLM feedback for this sweep (implies --record-and-score)")
+    parser.add_argument("--record-and-score", action="store_true",
+                        help="Record + VLM-score every candidate without using the scores")
     args = parser.parse_args()
 
     if not args.dry_run and not os.environ.get("OPENROUTER_API_KEY"):
@@ -151,7 +155,8 @@ def main():
             continue
 
         started = time.time()
-        code = run_one(args.task, settings_path, refine_path, seed_dir / "console.log", args.vlm)
+        code = run_one(args.task, settings_path, refine_path, seed_dir / "console.log", args.vlm,
+                       args.record_and_score)
         elapsed = time.time() - started
         results.append((seed, code, elapsed))
         logger.info(

@@ -5,7 +5,8 @@ num_eval: 5     # seeds the run's best reward is re-trained on, once, after the 
 base_seed: 42   # eval-phase seeds are base_seed + k + 1 (passed to each job as env SEED -> train.py --seed)
 max_workers: 48
 warm_start: False  # resume each iteration's jobs from the previous iteration's best checkpoint (cold start on iteration 1)
-vlm_feedback: True # whether to use VLM Critic for refinement (set to false to skip VLM Critic)
+vlm_feedback: False  # use VLM scores for selection + VLM critique in LLM feedback (implies record_and_score_videos)
+record_and_score_videos: False  # record + VLM-score every candidate (local docker + GPU, one VLM call each); no effect on selection/feedback alone
 vlm_margin: 0.1     # margin for VLM scoring; candidates must be within this fraction of the spread of fitness scores to be considered for VLM scoring.
 
 # Eureka agent (LLM) settings
