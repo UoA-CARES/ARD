@@ -43,6 +43,10 @@ logging.basicConfig(
 )
 logger = logging.getLogger(__name__)
 
+# VLM critic settings that change what score a candidate gets. A resumed run must
+# match the original on all of them, or scores across iterations aren't comparable.
+VLM_IDENTITY_KEYS = ("model", "camera_angle", "as_images", "sample_rate", "frame_cap", "temperature", "video_length")
+
 
 def load_yaml_config(config_path):
     """Safely load a YAML configuration file."""
@@ -245,15 +249,29 @@ def run_refinement(settings, task_cfg, refine_cfg, resume_dir=None):
     history = RewardHistory(output_dir=output_dir)
 
     # Settings that must match between the original run and a resumed one.
+    # Resume is only for recovering from an outage or accidental cancel, so every
+    # setting that changes a candidate's VLM score is locked too; operational
+    # ones (timeouts, retry caps, logging) may still change.
+    vlm_cfg = refine_cfg.get("vlm", {})
     run_identity = {
         "task": task_cfg["task"],
         "base_seed": base_seed,
         "sample": agent.samples,
         "warm_start": warm_start,
+        "vlm_feedback": vlm_feedback,
+        "record_and_score_videos": record_and_score,
+        "vlm_margin": refine_cfg.get("vlm_margin", 0.1),
+        "vlm": {k: vlm_cfg.get(k) for k in VLM_IDENTITY_KEYS},
     }
     completed_iterations = 0
     if resume_dir:
         state = load_state(resume_dir)
+        missing = [key for key in run_identity if key not in state]
+        if missing:
+            raise ValueError(
+                f"Cannot resume {resume_dir}: it predates resume checks for "
+                f"{missing} and can't be resumed safely"
+            )
         for key, value in run_identity.items():
             if state.get(key) != value:
                 raise ValueError(
