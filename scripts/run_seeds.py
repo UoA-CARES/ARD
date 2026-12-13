@@ -34,7 +34,7 @@ from pathlib import Path
 
 import yaml
 
-REPO_ROOT = Path(__file__).resolve().parent
+REPO_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_TASK = "Isaac-ARD-Repose-Cube-Shadow-Direct-v0"
 # DEFAULT_TASK = "Isaac-ARD-Humanoid-Direct-v0"
 DEFAULT_SEEDS = [50]
