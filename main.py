@@ -346,9 +346,17 @@ def run_refinement(settings, task_cfg, refine_cfg, resume_dir=None):
     history.save_json()
     return history
 
+def build_parser(add_help=True):
+    """The command line.
 
-def main():
-    parser = argparse.ArgumentParser(description="ARD reward-refinement pipeline")
+    Factored out of main() so scripts/run_seeds.py can reuse this exact flag set
+    (as a `parents=` parser, hence `add_help`) and forward every one of these
+    flags to each per-seed main.py call — a new flag added here is picked up by
+    the sweep driver with no change on its side.
+    """
+    parser = argparse.ArgumentParser(
+        description="ARD reward-refinement pipeline", add_help=add_help
+    )
     parser.add_argument("--refine", action="store_true",
                         help="Run LLM-based reward-function refinement")
     parser.add_argument("--settings", type=str, default="configs/settings.yaml",
