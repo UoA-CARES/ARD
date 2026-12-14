@@ -209,3 +209,9 @@ __marimo__/
 
 runs
 *.zip
+
+scripts/acra_tests/
+
+
+CLAUDE.md
+

@@ -26,12 +26,14 @@ import logging
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 
+from typing import Optional
 import yaml
 from tqdm import tqdm
 
 from src.refinement.llm_agent import EurekaAgent
 from src.evaluation import RewardEvaluator, FitnessScorer
 from src.reward_history import RewardHistory, STATUS_GENERATED, STATUS_GEN_FAILED
+
 from src.run_state import save_state, load_state
 
 logging.basicConfig(
@@ -40,6 +42,10 @@ logging.basicConfig(
     datefmt="%Y-%m-%d %H:%M:%S",
 )
 logger = logging.getLogger(__name__)
+
+# VLM critic settings that change what score a candidate gets. A resumed run must
+# match the original on all of them, or scores across iterations aren't comparable.
+VLM_IDENTITY_KEYS = ("model", "camera_angle", "as_images", "sample_rate", "frame_cap", "temperature", "video_length")
 
 
 def load_yaml_config(config_path):
@@ -90,6 +96,102 @@ def resolve_task_config(task_name, tasks_repo):
         f"Available: {available}"
     )
 
+def build_additional_task_context(evaluator, task_cfg) -> str:
+    """
+    Builds the additional cfg task context for the LLM. This is the environment configuration and any other task-specific configuration files that are needed for the LLM to understand the task.
+    """
+    sections = [
+        f"File `{os.path.basename(path)}`:\n{evaluator.get_additional_cfg_sources(path)}"
+        for path in task_cfg.get("additional_cfg_files", [])
+    ]
+    if not sections:
+        return ""
+    return "Below are the additional task configuration files:\n\n" + "\n\n".join(sections)
+
+def get_vlm_feedback(evaluator, record, task_cfg, refine_cfg, save=None) -> Optional[dict]:
+    """
+    Get feedback from the VLM module for a reward candidate.
+
+    Recording and the VLM call are separate resumable stages: videos already on
+    disk are reused, and only the failed stage is retried. Neither stage touches
+    ``record.status``, which describes the training job alone.
+
+    Args:
+        evaluator: The RewardEvaluator instance.
+        record: A candidate record from the refinement loop.
+        task_cfg: The task configuration dictionary.
+        refine_cfg: The refinement configuration dictionary.
+        save: Optional callable to persist progress after recording.
+
+    Returns:
+        The feedback dictionary from the VLM module, or None if feedback is not available.
+    """
+
+    from src.vlm import VLM
+
+    # Check if the candidate has a valid summary path for feedback
+    if not record.summary_path or not os.path.exists(record.summary_path):
+        logger.warning("Best candidate's summary path is not available for VLM feedback.")
+        return None
+
+    agent_config=refine_cfg.get("vlm", {})
+    record.video_length = agent_config.get("video_length", 200)  # Default to 200 steps if not specified
+
+    # Get the task desc and any task-specific information for the VLM
+    task_description = task_cfg["description"]
+    task_specific_information = task_cfg.get("task_specific_instruction", "")
+
+    # Get the requested camera angle
+    camera_angle = agent_config.get("camera_angle", 0)
+    target_suffix = f"camera_{camera_angle}.mp4"
+
+    max_video_attempts = int(agent_config.get("max_video_attempts", 2))
+
+    try:
+        # --- Stage: record videos (skipped if a previous attempt left them on disk)
+        if record.videos_done:
+            video_paths = record.video_paths
+        else:
+            if record.video_attempts >= max_video_attempts:
+                record.video_error = f"gave up after {record.video_attempts} recording attempt(s)"
+                logger.error(f"[{record.tag}] {record.video_error}")
+                return None
+            record.video_attempts += 1
+            video_paths = evaluator.record_videos(record) or []
+            record.video_paths = video_paths
+            # Persist before the (slow) VLM call so a crash there keeps the videos.
+            if save:
+                save()
+
+        # Search for the video path ending with the target suffix
+        video_path = next(
+            (path for path in video_paths if path.endswith(target_suffix)), None
+        )
+        if video_path is None:
+            if video_paths:
+                # Recorded, but not the camera we want: clear the paths so the next
+                # attempt re-records instead of videos_done skipping it forever.
+                record.video_error = f"no {target_suffix} among recorded videos"
+                record.video_paths = None
+            logger.warning(f"[{record.tag}] video '{target_suffix}' not available: {record.video_error}")
+            return None
+
+        # Initialise VLM
+        vlm = VLM(
+            video_path=video_path,
+            task_description=task_description,
+            task_specific_information=task_specific_information,
+            agent_config=agent_config,
+            seed=record.seed,
+        )
+        feedback = vlm.send_input_to_vlm()
+    except Exception as e:
+        logger.error(f"Error during VLM feedback: {e}")
+        record.vlm_error = str(e)
+        return None
+
+    vlm.save_vlm_feedback(feedback["reasoning"], os.path.dirname(record.summary_path))  # Save feedback to the same directory as training_summary.txt
+    return feedback
 
 def run_refinement(settings, task_cfg, refine_cfg, resume_dir=None):
     """Run the Eureka refinement loop for one task.
@@ -122,6 +224,7 @@ def run_refinement(settings, task_cfg, refine_cfg, resume_dir=None):
         reward_template=evaluator.get_reward_template(),
         env_source=evaluator.get_env_source(),
         agent_config=refine_cfg.get("agent", {}),
+        additional_cfg=build_additional_task_context(evaluator, task_cfg),
     )
 
     iterations = int(refine_cfg.get("iteration", 1))
@@ -129,6 +232,12 @@ def run_refinement(settings, task_cfg, refine_cfg, resume_dir=None):
     base_seed = int(refine_cfg.get("base_seed", 0))
     max_workers = min(agent.samples, int(refine_cfg.get("max_workers", agent.samples)))
     warm_start = bool(refine_cfg.get("warm_start", False))
+    # vlm_feedback (VLM-aware selection + feedback) needs VLM scores, so it
+    # always turns on recording + scoring; record_and_score_videos alone only
+    # records and scores, without changing selection or feedback.
+    vlm_feedback = bool(refine_cfg.get("vlm_feedback", False))
+    record_and_score = vlm_feedback or bool(refine_cfg.get("record_and_score_videos", False))
+    logger.info(f"vlm_feedback={vlm_feedback} record_and_score_videos={record_and_score}")
 
     # Checkpoint of the previous iteration's best candidate; None means cold
     # start (always true for iteration 1, since there is no previous best yet).
@@ -140,15 +249,29 @@ def run_refinement(settings, task_cfg, refine_cfg, resume_dir=None):
     history = RewardHistory(output_dir=output_dir)
 
     # Settings that must match between the original run and a resumed one.
+    # Resume is only for recovering from an outage or accidental cancel, so every
+    # setting that changes a candidate's VLM score is locked too; operational
+    # ones (timeouts, retry caps, logging) may still change.
+    vlm_cfg = refine_cfg.get("vlm", {})
     run_identity = {
         "task": task_cfg["task"],
         "base_seed": base_seed,
         "sample": agent.samples,
         "warm_start": warm_start,
+        "vlm_feedback": vlm_feedback,
+        "record_and_score_videos": record_and_score,
+        "vlm_margin": refine_cfg.get("vlm_margin", 0.1),
+        "vlm": {k: vlm_cfg.get(k) for k in VLM_IDENTITY_KEYS},
     }
     completed_iterations = 0
     if resume_dir:
         state = load_state(resume_dir)
+        missing = [key for key in run_identity if key not in state]
+        if missing:
+            raise ValueError(
+                f"Cannot resume {resume_dir}: it predates resume checks for "
+                f"{missing} and can't be resumed safely"
+            )
         for key, value in run_identity.items():
             if state.get(key) != value:
                 raise ValueError(
@@ -236,8 +359,33 @@ def run_refinement(settings, task_cfg, refine_cfg, resume_dir=None):
             run_records,
             checkpoint_path=warm_start_checkpoint if warm_start else None,
         )
+
+        # Record + VLM-score every candidate (only if record_and_score_videos, which
+        # vlm_feedback implies). Off by default: needs local docker + GPU and makes
+        # one paid VLM call per candidate.
+        for record in (run_records if record_and_score else []):
+            if record.vlm_done:
+                continue  # Resume: VLM feedback already exists for this candidate
+            vlm_feedback = get_vlm_feedback(
+                evaluator, record, task_cfg, refine_cfg, save=history.save_json
+            )
+            if vlm_feedback:
+                logger.info(f"VLM feedback received for record {record.index}:\n{vlm_feedback}")
+                record.vlm_response = vlm_feedback["reasoning"]  # Store the VLM feedback in the record
+                record.vlm_score = vlm_feedback["score"]  # Store the VLM score in the record
+            else:
+                logger.info(f"No VLM feedback received for record {record.index}.")
+            # Persist per candidate so a crash loses at most the one in flight.
+            history.save_json()
+
+
         scorer.score_all(run_records)
-        best = scorer.select_best(run_records)
+        if refine_cfg.get("vlm_feedback", False):
+            logger.info("Selecting best candidate using VLM scoring with margin")
+            best = scorer.select_best_vlm(run_records, margin=refine_cfg.get("vlm_margin", 0.1))  # Use VLM scoring with margin
+        else:
+            logger.info("Selecting best candidate using fitness scoring only")
+            best = scorer.select_best(run_records)  # Use fitness scoring only
 
         if best is None:
             logger.error("No candidate trained successfully; requesting a rewrite")
@@ -265,32 +413,6 @@ def run_refinement(settings, task_cfg, refine_cfg, resume_dir=None):
 
         logger.info(f"Best candidate idx={best.index} fitness={best.fitness:.4f}")
 
-        # --- Eval phase: re-train the best reward num_eval times to score it --
-        # eval_records = [
-        #     history.new_record(
-        #         iteration=i, index=k, phase="eval", tag=f"iter{i}_eval_{k}",
-        #         seed=base_seed + k + 1, model=agent.model, temperature=agent.temperature,
-        #         reward_method=best.reward_method, raw_response=best.raw_response,
-        #         status=STATUS_GENERATED,
-        #     )
-        #     for k in range(num_eval)
-        # ]
-        # evaluator.evaluate(
-        #     eval_records,
-        #     checkpoint_path=warm_start_checkpoint if warm_start else None,
-        # )
-        # scorer.score_all(eval_records)
-        # best_eval = scorer.select_best(eval_records)
-        # best_eval = None
-        # winner = best_eval or best
-        # summary_path = winner.summary_path
-        # if best_eval:
-        #     logger.info(f"Eval fitness (best of {num_eval}): {best_eval.fitness:.4f}")
-
-        # Carry this iteration's winning checkpoint into the next iteration.
-        if warm_start and best.checkpoint_path:
-            warm_start_checkpoint = best.checkpoint_path
-
         # --- Feedback phase: fold the outcome back into the conversation -----
         # The summary must come from the run that was scored: the LLM is shown
         # its own code next to that same run's numbers. Pairing the code with a
@@ -299,9 +421,17 @@ def run_refinement(settings, task_cfg, refine_cfg, resume_dir=None):
         # Today only the winner is fed back; because the history retains every
         # candidate with its summary, feeding the whole batch back later is just
         # a different read of `run_records` — no structural change needed.
-        feedback = agent.receive_feedback(
-            best.raw_response, summary_path=best.summary_path
-        )
+        if refine_cfg.get("vlm_feedback", False) and best.vlm_response:
+            logger.info("vlm_feedback is enabled; merging VLM feedback with LLM feedback")
+            feedback = agent.receive_feedback(
+                best.raw_response, summary_path=best.summary_path, vlm_feedback=best.vlm_response
+            )
+        else:
+            logger.info("vlm_feedback is disabled; using only LLM feedback")
+            feedback = agent.receive_feedback(
+                best.raw_response, summary_path=best.summary_path
+            )
+        logger.info(f"Successfully merged feedback for candidate idx={best.index}")
         history.update(best, feedback_text=feedback)
         _save_progress(i)
 
@@ -313,7 +443,13 @@ def run_refinement(settings, task_cfg, refine_cfg, resume_dir=None):
     # that a later iteration discards, and still leave the final winner scored by
     # a single seed. `select_best` over every run record marks that winner (and
     # only it) as `selected_best` in the history.
-    best = scorer.select_best([r for r in history.all() if r.phase == "run"])
+    if refine_cfg.get("vlm_feedback", False):
+        logger.info("Selecting best candidate for evaluation using VLM scoring with margin")
+        best = scorer.select_best_vlm([r for r in history.all() if r.phase == "run"], margin=refine_cfg.get("vlm_margin", 0.1))  # Use VLM scoring with margin
+    else:
+        logger.info("Selecting best candidate for evaluation using fitness scoring only")
+        best = scorer.select_best([r for r in history.all() if r.phase == "run"])  # Use fitness scoring only
+
     if best is None:
         logger.error("No candidate trained successfully in any iteration; skipping eval")
         return history
@@ -372,10 +508,22 @@ def build_parser(add_help=True):
                         help="Resume each iteration from the previous iteration's "
                              "de-noised winner instead of random weights (default: "
                              "false, or refineconfig.yaml's warm_start).")
+    parser.add_argument("--vlm", action="store_true",
+                        help="Use VLM scores for candidate selection and add the VLM "
+                             "critique to the LLM feedback. Implies --record-and-score.")
+    parser.add_argument("--record-and-score", action="store_true",
+                        help="Record a play.py rollout of every candidate and score it "
+                             "with the VLM (needs local docker + GPU; one VLM call per "
+                             "candidate). Does not change selection or feedback.")
     parser.add_argument("--resume", type=str, default=None, metavar="RUN_DIR",
                         help="Continue an interrupted refinement run stored in RUN_DIR "
                              "(e.g. runs/<task>/<timestamp>). Finished candidates are "
                              "not retrained.")
+    return parser
+
+
+def main():
+    parser = build_parser()
     args = parser.parse_args()
 
     settings = load_yaml_config(args.settings)
@@ -389,6 +537,10 @@ def build_parser(add_help=True):
         refine_cfg = load_yaml_config(args.refineconfig)
         if args.warm_start:
             refine_cfg["warm_start"] = True
+        if args.vlm:
+            refine_cfg["vlm_feedback"] = True
+        if args.record_and_score or args.vlm:
+            refine_cfg["record_and_score_videos"] = True
         run_refinement(settings, task_cfg, refine_cfg, resume_dir=args.resume)
     else:
         parser.print_help()

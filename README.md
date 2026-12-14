@@ -136,6 +136,9 @@ python main.py --refine --settings configs/settings.yaml \
                --refineconfig configs/refineconfig.yaml
 # enable warm-starting (off by default), overriding refineconfig.yaml's warm_start:
 python main.py --refine --task cartpole --warm-start
+
+# enable VLM feedback
+python main.py --refine --task cartpole --vlm
 # continue an interrupted run (crash, network loss, killed HPC job):
 python main.py --refine --task cartpole --resume runs/cartpole/20260831-142300
 ```
