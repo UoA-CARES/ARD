@@ -482,7 +482,6 @@ def run_refinement(settings, task_cfg, refine_cfg, resume_dir=None):
     history.save_json()
     return history
 
-
 def build_parser(add_help=True):
     """The command line.
 
