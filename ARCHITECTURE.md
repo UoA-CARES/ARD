@@ -30,9 +30,3 @@ As in Eureka, the messages to the LLM only contain the last best reward and its 
 ## The summary for the LLM
 
 rl_games logs about 30 values. Most of them say nothing about the reward, so the LLM gets only these: everything that the task logs (`Episode/...`), `episode_lengths/iter`, `rewards/iter`, `losses/entropy` and `info/last_lr`. The list is `SUMMARY_TAG_ALLOWLIST` in `src/evaluation/config.py`.
-
-## Warm start
-
-With `warm_start`, every training of an iteration continues from the best checkpoint of the previous iteration. rl_games also continues to count from the epoch of that checkpoint. So ARD adds this number to `runner.max_iterations`. Without `runner.max_iterations`, the training stops at the last epoch of the task, which can be very soon.
-
-The final score with `num_eval` seeds always trains from zero.

@@ -55,8 +55,7 @@ Other arguments:
 
 | Argument | Description |
 |---|---|
-| `--resume <run_dir>` | Continue a stopped run, for example `runs/Isaac-ARD-Cartpole-v0/20260831-142300`. Finished trainings and LLM answers are used again. `task`, `base_seed`, `sample` and `warm_start` must be the same as before. |
-| `--warm-start` | Start each training from the best checkpoint of the previous iteration. This is not in Eureka, and off by default. |
+| `--resume <run_dir>` | Continue a stopped run, for example `runs/Isaac-ARD-Cartpole-v0/20260831-142300`. Finished trainings and LLM answers are used again. `task`, `base_seed` and `sample` must be the same as before. |
 | `--settings`, `--refineconfig`, `--taskconfig` | Use other config files. `--taskconfig` is only used without `--task`. |
 
 ## Configuration

@@ -70,57 +70,34 @@ class RewardEvaluator:
     def get_env_source(self) -> str:
         return self.workspace.get_env_source()
 
-    @staticmethod
-    def _checkpoint_epoch(checkpoint_path: str) -> int:
-        """Return the number of epochs that a checkpoint was trained for (0 if unknown)."""
-        try:
-            import torch
-            state = torch.load(checkpoint_path, map_location="cpu", weights_only=False)
-            return int(state.get("epoch", 0))
-        except Exception as e:  # noqa: BLE001 - any read/unpickle failure
-            logger.warning(f"Could not read epoch count from {checkpoint_path}: {e}")
-            return 0
-
-    def _build_train_args(
-        self, seed: Optional[int], checkpoint_path: Optional[str]
-    ) -> List[str]:
+    def _build_train_args(self, seed: Optional[int]) -> List[str]:
         """Arguments for the training script, see the README of ard-isaaclab-tasks."""
         args = ["--task", self.task, "--headless"]
         if seed is not None:
             args += ["--seed", str(seed)]
-        max_iterations = self.max_iterations
-        if checkpoint_path:
-            args += ["--checkpoint", checkpoint_path]
-            # rl_games continues to count from the epoch of the checkpoint, so add it.
-            if max_iterations is not None:
-                max_iterations = int(max_iterations) + self._checkpoint_epoch(checkpoint_path)
-        if max_iterations is not None:
-            args += ["--max_iterations", str(max_iterations)]
+        if self.max_iterations is not None:
+            args += ["--max_iterations", str(self.max_iterations)]
         if self.num_envs is not None:
             args += ["--num_envs", str(self.num_envs)]
         if "Vision" in self.task:
             args.append("--enable_cameras")  # train.py does not do it by itself
         return args + self.extra_args
 
-    def evaluate(
-        self,
-        records: List[RewardRecord],
-        checkpoint_path: Optional[str] = None,
-    ) -> List[RewardRecord]:
-        """Train all records. With ``checkpoint_path`` (warm start), they continue from it."""
+    def evaluate(self, records: List[RewardRecord]) -> List[RewardRecord]:
+        """Train all records, one at a time."""
         for record in records:
             if self._is_done(record):
                 logger.info(f"[{record.tag}] already finished; skipping (resume)")
                 continue
             try:
-                self._run_record(record, checkpoint_path)
+                self._run_record(record)
             finally:
                 if self.on_record_done is not None:
                     self.on_record_done(record)
 
         return records
 
-    def _run_record(self, record: RewardRecord, checkpoint_path: Optional[str]):
+    def _run_record(self, record: RewardRecord):
         if not record.has_method:
             record.status = STATUS_GEN_FAILED
             return
@@ -137,7 +114,7 @@ class RewardEvaluator:
         result = self.runner.run(
             codebase=codebase,
             work_dir=work_dir,
-            train_args=self._build_train_args(record.seed, checkpoint_path),
+            train_args=self._build_train_args(record.seed),
             timeout_seconds=self.timeout_seconds,
         )
         record.status = result.status

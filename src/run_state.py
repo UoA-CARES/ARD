@@ -1,6 +1,6 @@
 """
 Run-level state for ``--resume``: what the refinement loop needs besides the
-reward history (completed iteration count, warm-start checkpoint, LLM messages).
+reward history (completed iteration count, LLM messages).
 
 Stored as ``run_state.json`` in the run directory, written atomically.
 """

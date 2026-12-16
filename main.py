@@ -109,9 +109,7 @@ def run_refinement(settings, task_cfg, refine_cfg, resume_dir=None):
     num_eval = int(refine_cfg.get("num_eval", 1))
     base_seed = int(refine_cfg.get("base_seed", 0))
     max_workers = min(agent.samples, int(refine_cfg.get("max_workers", agent.samples)))
-    warm_start = bool(refine_cfg.get("warm_start", False))
 
-    warm_start_checkpoint = None  # the best checkpoint of the previous iteration
     history = RewardHistory(output_dir=output_dir)
 
     # A resumed run must have the same settings as the original one.
@@ -119,7 +117,6 @@ def run_refinement(settings, task_cfg, refine_cfg, resume_dir=None):
         "task": task_cfg["task"],
         "base_seed": base_seed,
         "sample": agent.samples,
-        "warm_start": warm_start,
     }
     completed_iterations = 0
     if resume_dir:
@@ -133,10 +130,6 @@ def run_refinement(settings, task_cfg, refine_cfg, resume_dir=None):
         history.load_json()
         completed_iterations = int(state["completed_iterations"])
         agent.messages = state["messages"]
-        warm_start_checkpoint = state.get("warm_start_checkpoint")
-        if warm_start_checkpoint and not os.path.exists(warm_start_checkpoint):
-            logger.warning(f"Warm-start checkpoint missing, cold-starting: {warm_start_checkpoint}")
-            warm_start_checkpoint = None
         logger.info(
             f"Resuming {resume_dir}: {completed_iterations} iteration(s) done, "
             f"{len(history.all())} record(s) loaded"
@@ -147,7 +140,6 @@ def run_refinement(settings, task_cfg, refine_cfg, resume_dir=None):
         save_state(output_dir, {
             **run_identity,
             "completed_iterations": completed,
-            "warm_start_checkpoint": warm_start_checkpoint,
             "messages": agent.messages,
         })
 
@@ -193,12 +185,7 @@ def run_refinement(settings, task_cfg, refine_cfg, resume_dir=None):
 
         # --- 2. Train them and select the best one ---
         logger.info(f"Evaluating {sum(r.has_method for r in run_records)} candidate(s)")
-        if warm_start and warm_start_checkpoint:
-            logger.info(f"Warm-starting from {warm_start_checkpoint}")
-        evaluator.evaluate(
-            run_records,
-            checkpoint_path=warm_start_checkpoint if warm_start else None,
-        )
+        evaluator.evaluate(run_records)
         scorer.score_all(run_records)
         best = scorer.select_best(run_records)
 
@@ -219,9 +206,6 @@ def run_refinement(settings, task_cfg, refine_cfg, resume_dir=None):
             continue
 
         logger.info(f"Best candidate idx={best.index} fitness={best.fitness:.4f}")
-
-        if warm_start and best.checkpoint_path:
-            warm_start_checkpoint = best.checkpoint_path
 
         # --- 3. Give the best one and its training summary back to the LLM ---
         feedback = agent.receive_feedback(
@@ -282,9 +266,6 @@ def build_parser(add_help=True):
                         help="Path to task configuration YAML (used if --task is omitted)")
     parser.add_argument("--refineconfig", type=str, default="configs/refineconfig.yaml",
                         help="Path to refinement configuration YAML")
-    parser.add_argument("--warm-start", action="store_true",
-                        help="Start each training from the best checkpoint of the previous "
-                             "iteration (default: refineconfig.yaml's warm_start).")
     parser.add_argument("--resume", type=str, default=None, metavar="RUN_DIR",
                         help="Continue an interrupted refinement run stored in RUN_DIR "
                              "(e.g. runs/<task>/<timestamp>). Finished candidates are "
@@ -305,8 +286,6 @@ def main():
 
     if args.refine:
         refine_cfg = load_yaml_config(args.refineconfig)
-        if args.warm_start:
-            refine_cfg["warm_start"] = True
         run_refinement(settings, task_cfg, refine_cfg, resume_dir=args.resume)
     else:
         parser.print_help()

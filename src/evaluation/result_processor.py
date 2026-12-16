@@ -33,7 +33,7 @@ class CapturedArtifacts:
     log_path: str            # rl_games run folder
     tb_path: str             # TensorBoard file
     summary_path: str        # summary for the LLM
-    checkpoint_path: Optional[str] = None
+    checkpoint_path: Optional[str] = None  # trained policy
 
 
 class ResultProcessor:
@@ -53,7 +53,7 @@ class ResultProcessor:
 
     @staticmethod
     def find_checkpoint(run_dir: str) -> Optional[str]:
-        """Find the checkpoint for a warm start.
+        """Find the trained policy.
 
         rl_games keeps the best policy in ``<name>.pth``. If a short training does not have
         it yet, take the newest ``last_<name>_ep_<N>_rew_<R>.pth``.

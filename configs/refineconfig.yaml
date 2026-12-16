@@ -3,8 +3,6 @@ iteration: 5
 num_eval: 5        # seeds for the final score of the best reward
 base_seed: 42      # the final seeds are base_seed + 1, + 2, ...
 max_workers: 48    # LLM calls at the same time
-warm_start: False  # start each training from the best checkpoint of the previous iteration
-                   # (not in Eureka; also set runner.max_iterations in settings.yaml)
 
 # The LLM that writes the rewards
 agent:
