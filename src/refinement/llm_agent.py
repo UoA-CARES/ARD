@@ -1,15 +1,4 @@
-"""
-LLM Agent for autonomous reward design (Eureka-style).
-
-The agent proposes complete ``compute_reward(self)`` methods for an ard-isaaclab-tasks
-environment, then iterates on them using training feedback (per-component scalar
-trends + the fixed ``fitness_function`` evaluation metric). The proposed method is
-spliced into the task env via AST and dispatched for training by the evaluator.
-
-``compute_reward`` returns two things — the total reward and a dict of its named
-components — which is what closes the loop: the task layer logs every component to
-TensorBoard, and the next iteration's feedback shows the LLM what each one did.
-"""
+"""The LLM that writes the ``compute_reward`` methods, as in Eureka."""
 
 import re
 import os
@@ -21,19 +10,14 @@ from src.refinement.files_operation import load_prompts
 
 logger = logging.getLogger(__name__)
 
-# A valid proposal must define a `compute_reward(self ...)` method — the ARD edit
-# target. `_get_rewards` is a fixed framework hook the LLM must not rewrite, so a
-# response offering one is not accepted as a proposal.
 COMPUTE_REWARD_RE = re.compile(r"def\s+compute_reward\s*\(\s*self\b", re.DOTALL)
 
-# Used when an iteration failed and no per-candidate reason was captured. A concrete
-# reason is always preferable — see `receive_feedback`'s `failure_msg`.
+# For a failed candidate without a known reason.
 GENERIC_FAILURE_MSG = (
     "No reward function trained successfully this iteration, and the reason was not "
     "captured. Rewrite an entirely new reward function."
 )
 
-# Code-block extraction patterns, most-specific first.
 _CODE_PATTERNS = [
     r"```python(.*?)```",
     r"```(.*?)```",
@@ -42,13 +26,11 @@ _CODE_PATTERNS = [
 
 class EurekaAgent:
     """
-    LLM reward designer.
-
     Args:
-        task_description: Natural-language description of the task goal.
-        reward_template: Pristine ``compute_reward`` source (the contract to fill in).
-        env_source: Full task env-class source (LLM task context).
-        agent_config: {model, base_url, sample, temperature?}.
+        task_description: The goal of the task, in plain language.
+        reward_template: The task's original ``compute_reward`` method.
+        env_source: The task's full env file.
+        agent_config: The ``agent`` block of configs/refineconfig.yaml.
     """
 
     def __init__(
@@ -100,31 +82,13 @@ class EurekaAgent:
         summary_path: str = None,
         failure_msg: str = None,
     ) -> str:
-        """
-        Fold the previous iteration's outcome into the conversation.
-
-        Two feedback paths, as in Eureka. A candidate that *trained* gets the policy
-        summary: each reward component's statistics and trend (logged as
-        ``Episode/components_*`` by the task layer), which is what the code-feedback
-        tips ask the LLM to reason over before it rewrites anything. A candidate that
-        *failed* gets the reason it failed, so the next attempt can fix it rather than
-        repeat it.
+        """Add the result of an iteration to the messages. Returns the feedback text.
 
         Args:
-            best_response_text: Raw LLM response that produced the best run — or, when
-                the whole iteration failed, one of the failed candidates' responses.
-            summary_path: Path to that run's training_summary.txt, or None if the
-                iteration failed entirely.
-            failure_msg: Why that same candidate failed (its ``eval_error``), used only
-                when ``summary_path`` is absent. It must describe the candidate whose
-                code is being shown as ``best_response_text``: the LLM is about to see
-                its own code next to this reason, and pairing code with another
-                candidate's error would send it after the wrong bug. Falls back to a
-                generic rewrite request when the reason was not captured.
-
-        Returns:
-            The exact feedback message text appended to the conversation (so the
-            caller can record what was sent back to the LLM).
+            best_response_text: The LLM response of one candidate: the best one, or a
+                failed one if all failed. The other arguments are about the same one.
+            summary_path: Its training summary, if it was trained.
+            failure_msg: Otherwise, the reason why it failed.
         """
         if summary_path and os.path.exists(summary_path):
             with open(summary_path, "r") as f:
@@ -147,18 +111,16 @@ class EurekaAgent:
         if len(self.messages) == 2:
             self.messages += [assistant_msg, user_msg]
         else:
-            # Keep the window to system + initial-user + last assistant/user pair.
+            # Keep only the last answer and its feedback, as in Eureka.
             self.messages[-2] = assistant_msg
             self.messages[-1] = user_msg
         return feedback_content
 
     def func_gen(self, messages, seed=None):
-        """
-        Query the LLM and return (method_source, raw_response).
+        """Ask the LLM for a reward. Returns (compute_reward code, full response).
 
-        ``seed`` varies the sampler per candidate so identical prompts no longer
-        collapse to identical completions (and stays reproducible). Retries until a
-        response contains a valid ``compute_reward`` method.
+        Each candidate needs its own ``seed``. With the same prompt and the same seed,
+        some providers always return the same answer.
         """
         max_retries = 10
         for attempt in range(1, max_retries + 1):
@@ -184,13 +146,13 @@ class EurekaAgent:
 
     @staticmethod
     def _extract_method(response: str):
-        """Pull the first fenced code block that defines a compute_reward method."""
+        """Return the first code block with a compute_reward method."""
         for pattern in _CODE_PATTERNS:
             for match in re.findall(pattern, response, re.DOTALL):
                 block = match.strip()
                 if COMPUTE_REWARD_RE.search(block):
                     return block
-        # Fall back to the raw response if it itself is a bare method.
+        # Some responses are only the method, without a code block.
         if COMPUTE_REWARD_RE.search(response):
             return response.strip()
         return None

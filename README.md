@@ -2,185 +2,98 @@
 
 ARD is an LLM-driven reward-design pipeline for reinforcement learning in NVIDIA Isaac Lab. You describe a task in plain language, an LLM proposes reward functions, ARD trains each one with PPO and scores it on a fixed evaluation metric, then feeds the results back to the LLM so it can improve the next batch. This is an Eureka-style loop: it searches for a reward that actually solves the task.
 
-ARD is a **thin orchestrator**. It does not carry the Isaac Lab / rl_games stack itself; each candidate trains inside a docker container. It depends on one companion repo:
+The tasks and the training scripts are in a second repo, [`ard-isaaclab-tasks`](../ard-isaaclab-tasks). ARD itself does not need Isaac Lab.
 
-- **[`ard-isaaclab-tasks`](../ard-isaaclab-tasks)**, the RL task substrate. Three tasks are registered as `Isaac-ARD-*`, each isolating its reward in a single `compute_reward` method (ARD's edit target) that returns `(total_reward, reward_components)`, and logging a fixed `fitness_function` evaluation metric from `_get_dones`, independent of the reward.
-
-For each candidate, ARD builds that repo's `Dockerfile`, then either `docker run`s it on the local machine one candidate at a time (`LocalRunner`), or builds, pushes, and submits it to the CARES HPC Scheduler, where the whole batch trains concurrently (`HPCRunner`). Which path is used is set by `runner.backend` in `configs/settings.yaml`. LLM generation is fanned out across threads either way; only the training step differs between backends.
-
-## What's new in v0.3.0
-
-- **HPC support.** Set `runner.backend: hpc` to train a whole batch of candidates at once on the CARES HPC Scheduler, instead of one at a time locally. See [Prerequisites](#prerequisites) and [Configuration](#configuration) below.
-- **Updated task set.** `ard-isaaclab-tasks` dropped its older multi-task suite (Humanoid, Franka-Cabinet, Allegro-Repose, Forge-NutThread, Shadow-Hand-Over; still available at tag `v0.2.0`) in favor of three tasks: Cartpole, Shadow Hand Repose, and Shadow Hand Repose Vision. See the [task table](#running) below.
+> **HPC:** the HPC support is removed for now. It will come back with the new `scripts/hpc_train.py` of `ard-isaaclab-tasks`.
 
 ## How the loop works
 
-```
-                    ┌───────────────────── ARD (this repo) ─────────────────────┐
-  task description ─►  EurekaAgent: proposes N compute_reward methods            │
-                    │      ▲                        │                           │
-                    │      │ feedback           AST inject each into a fresh    │
-                    │      │ (fitness +         copy of ard-isaaclab-tasks      │
-                    │      │  scalar summary)       │                           │
-                    │   best run                tar.gz codebase per candidate   │
-                    │      │                        │                           │
-                    │   ResultProcessor ◄── logs ── Runner (local or HPC)       │
-                    └──────────────────────────────────────────────────────────┘
-                        local backend: builds + docker runs one candidate at a time
-                        hpc backend:   builds, pushes, and submits the whole batch at once
-                        either way, trains PPO (rl_games) and scores by fitness_function
-```
+In every iteration:
 
-One refinement iteration:
+1. **Generate.** The LLM writes `sample` versions of the task's `compute_reward` method. Each one returns the total reward, and a dict with every reward component.
+2. **Train.** For each version, ARD makes a copy of `ard-isaaclab-tasks`, puts the reward in, and runs `scripts/docker_train.py` of that copy. This happens one at a time, on this machine.
+3. **Score.** The score of a reward is the highest `fitness_function` value in its training. This metric belongs to the task, so the LLM can't change it.
+4. **Give feedback.** The LLM gets its best reward and the summary of that training: how every reward component, the fitness and some training values changed. If all rewards failed, it gets one of them and the error text.
 
-1. **Generate.** The LLM proposes `sample` candidate `compute_reward(self)` methods. Each returns **two** things, as in Eureka: the total reward, and a dict naming every component that went into it.
-2. **Inject.** Each candidate is spliced into a fresh copy of `ard-isaaclab-tasks` via AST and packed into a `.tar.gz` codebase. With `warm_start` on and a previous iteration's winner already known, that winner's checkpoint is baked into the same tarball (see step 6), so every candidate this iteration resumes from it instead of random weights.
-3. **Run.** Each codebase (with its `Dockerfile`) is trained according to `runner.backend`: the local backend builds and `docker run`s each candidate in turn; the HPC backend builds, pushes, and submits the whole batch to the CARES scheduler and trains it concurrently. Either way the task is selected via the job's config (`TASK`, plus `SEED` for eval runs).
-4. **Score.** Each finished job's `logs/` are read from its work dir; each is scored by its `fitness_function` (from the training TensorBoard logs). The same logs carry every reward component the candidate named, as `Episode/components_<name>`. The feedback summary keeps those, the fitness metric, and four rl_games training scalars — not the whole event file.
-5. **Re-evaluate & feed back.** The iteration's best candidate is retrained `num_eval` times to de-noise its score, and its training summary is fed back to the LLM to inform the next iteration.
-6. **Warm-start.** With `warm_start` enabled (`refineconfig.yaml`'s `warm_start: true`, or pass `--warm-start` — off by default), the de-noised winner's checkpoint is carried forward as the next iteration's starting point — read back in at step 2 above. Iteration 1 always cold-starts, since no previous winner exists yet.
+After the last iteration, the best reward of all iterations is trained again with `num_eval` seeds. The mean fitness is its final score. So the number of trainings is `iteration * sample + num_eval`.
 
-This repeats every iteration, not just once at the end — each iteration both scores a winner and hands its checkpoint forward. Total trainings per task = `iteration * (sample + num_eval)`.
+[`ARCHITECTURE.md`](ARCHITECTURE.md) explains the design.
 
-**Reward components stay observable.** This is Eureka's central mechanism. Because `compute_reward` returns its components alongside the total, the task layer logs each one to TensorBoard, and each iteration's feedback shows the LLM how every component it wrote behaved over training — so it can rescale, rewrite, or discard them on evidence rather than guesswork. The framework does that logging in `_get_rewards`, a fixed hook ARD never rewrites, so no candidate can drop it.
+## Setup
 
-The evaluation metric is **isolated in the task layer**: it lives in each task's `_get_dones`, not in `compute_reward`, so the LLM can rewrite the reward freely without ever altering the scoreboard it is judged on. See [`ARCHITECTURE.md`](ARCHITECTURE.md) for the injection mechanism and design rationale.
-
-## Prerequisites
-
-Common to both backends:
-
-- Python 3.10+. ARD's own dependencies are light (no Isaac Lab needed on the host):
-
-  ```bash
-  pip install -r requirements.txt
-  ```
-
-- A local checkout of **`ard-isaaclab-tasks`** (path set in `configs/settings.yaml`).
-- An LLM endpoint (OpenRouter-compatible by default).
-
-**Local backend** (`runner.backend: local`, the default):
-
-- **docker** on the local machine, with the NVIDIA container runtime for GPU jobs (`--gpus all`). ARD builds the `ard-isaaclab-tasks` `Dockerfile` per job, so no training image needs to be prebuilt.
-
-**HPC backend** (`runner.backend: hpc`, for the CARES HPC Scheduler):
-
-- **docker** on the local machine, to build and push each candidate's image.
-- the **hpc-client** package, installed and logged in:
-
-  ```bash
-  pip install -e /path/to/hpc-client
-  hpc-client configure --scheduler-url http://<scheduler-host>:8080
-  hpc-client login <upi>
-  ```
-
-  Also set `HPC_PASSWORD` so ARD can relogin automatically if this session expires mid-run; see [Secrets](#secrets) below.
-
-- **your UPI**, which names your per-user image repository on the registry
-  (`<upi>_ard-isaaclab`). Keep it out of version control by exporting it instead of
-  writing it into `configs/settings.yaml`:
-
-  ```bash
-  export ARD_UPI=<upi>
-  ```
-
-- the CARES registry trusted as an insecure registry so `docker push` works (see `ard-isaaclab-tasks/docs/HPC.md` for the one-time Docker config).
-
-## Configuration
-
-Three YAML files under `configs/`:
-
-| File | What it sets |
-|---|---|
-| `settings.yaml` | `tasks_repo`, `output_dir`, `build_root`, and the `runner` block (see below). |
-| `taskconfig.yaml` | The task: `task` (e.g. `Isaac-ARD-Cartpole-v0`), `env_file` (the env whose `compute_reward` is rewritten), `description` (the LLM's brief), `max_iterations`. |
-| `refineconfig.yaml` | The loop: `iteration`, `num_eval`, `base_seed`, `warm_start` (default `false` — resume each iteration from the previous iteration's de-noised winner instead of random weights, when enabled; see [How the loop works](#how-the-loop-works)), and the `agent` block (`model`, `base_url`, `sample`, `temperature`). |
-
-`runner.backend` in `settings.yaml` picks how candidates train:
-
-- `local`: `use_gpu`, `timeout_seconds`, `image`, and optional `env` / `build_args` / `command_template`.
-- `hpc`: an `hpc` block with `registry`, `upi` (yours; namespaces the `<upi>_ard-isaaclab` image repo — leave empty to read `$ARD_UPI`), `nas_outputs`, `max_runtime_hours`, `poll_seconds`, `datasets`, `job_name_prefix`, `extra_args`.
-
-See the comments in `configs/settings.yaml` for what each key does.
-
-### Secrets
-
-Secrets come from the environment, never the configs. Add them to your shell's startup file so every new terminal has them, instead of exporting them by hand each time:
-
-1. Open `~/.bashrc` in an editor.
-2. Add these lines at the end:
+1. Do the [Docker setup](../ard-isaaclab-tasks/README.md#docker-running) of `ard-isaaclab-tasks`.
+2. Install the Python packages (Python 3.10 or newer):
 
    ```bash
-   export OPENROUTER_API_KEY=...      # LLM key, required for every run
-   export ARD_UPI=...                 # HPC backend only, names your <upi>_ard-isaaclab image repo
-   export HPC_PASSWORD=...            # HPC backend only, lets ARD relogin automatically
+   pip install -r requirements.txt
    ```
 
-3. Reload it in your current shell:
+3. Set `tasks_repo` in `configs/settings.yaml` to your `ard-isaaclab-tasks` folder.
+4. Add your LLM key to `~/.bashrc`, then open a new terminal:
 
    ```bash
-   source ~/.bashrc
+   export OPENROUTER_API_KEY=...
    ```
-
-`OPENROUTER_API_KEY` is always required. `HPC_PASSWORD` only matters with `runner.backend: hpc`: without it, an expired `hpc-client` session stops the run and asks you to run `hpc-client login` again by hand instead of ARD recovering on its own.
 
 ## Running
 
 ```bash
-python main.py --refine
-# a specific task by name (resolves its ard_meta.yaml in tasks_repo):
 python main.py --refine --task cartpole
-# explicit configs:
-python main.py --refine --settings configs/settings.yaml \
-               --taskconfig configs/taskconfig.yaml \
-               --refineconfig configs/refineconfig.yaml
-# enable warm-starting (off by default), overriding refineconfig.yaml's warm_start:
-python main.py --refine --task cartpole --warm-start
-# continue an interrupted run (crash, network loss, killed HPC job):
-python main.py --refine --task cartpole --resume runs/cartpole/20260831-142300
 ```
 
-### Resuming a run
+`--task` is the folder name or the ID of any task with an `ard_meta.yaml`:
 
-`--resume <run_dir>` continues a run from its saved state. Finished candidates are not retrained, candidates already generated are not sent to the LLM again, and the LLM conversation and warm-start checkpoint are restored. Settings that change the run (`task`, `base_seed`, `sample`, `warm_start`) must match the original, or the resume is refused. On the HPC backend, jobs that were already submitted are re-attached by job ID. Their spec is not saved, so if one of them returns no results, it is marked failed instead of being resubmitted.
+| `--task` | Task ID |
+|---|---|
+| `cartpole` (fast, for a first test) | `Isaac-ARD-Cartpole-v0` |
+| `humanoid` | `Isaac-ARD-Humanoid-Direct-v0` |
+| `shadow_hand` | `Isaac-ARD-Repose-Cube-Shadow-Direct-v0` |
+| `shadow_hand_vision` | `Isaac-ARD-Repose-Cube-Shadow-Vision-Direct-v0` |
+| `masa_hand` | `Isaac-ARD-Repose-Cube-Masa-FF-Direct-v0` |
 
-To refine a different task, either point `taskconfig.yaml` at it (`task` + `env_file`) or pass `--task` with the directory name or the registered task ID:
+Other arguments:
 
-| Task (`--task`) | Task ID | Env file (under `ard-isaaclab-tasks`) | Use for |
-|---|---|---|---|
-| `cartpole` | `Isaac-ARD-Cartpole-v0` | `…/tasks/direct/cartpole/cartpole_env.py` | smoke test |
-| `shadow_hand` | `Isaac-ARD-Repose-Cube-Shadow-Direct-v0` | `…/tasks/direct/shadow_hand/shadow_hand_env.py` | full task, state observations |
-| `shadow_hand_vision` | `Isaac-ARD-Repose-Cube-Shadow-Vision-Direct-v0` | `…/tasks/direct/shadow_hand_vision/shadow_hand_vision_env.py` | full task, vision observations |
+| Argument | Description |
+|---|---|
+| `--resume <run_dir>` | Continue a stopped run, for example `runs/Isaac-ARD-Cartpole-v0/20260831-142300`. Finished trainings and LLM answers are used again. `task`, `base_seed`, `sample` and `warm_start` must be the same as before. |
+| `--warm-start` | Start each training from the best checkpoint of the previous iteration. This is not in Eureka, and off by default. |
+| `--settings`, `--refineconfig`, `--taskconfig` | Use other config files. `--taskconfig` is only used without `--task`. |
 
-The vision task does not run on the HPC backend yet (an RTX renderer issue on the worker GPUs); run it locally or in Docker instead.
+## Configuration
+
+| File | What it sets |
+|---|---|
+| `configs/settings.yaml` | Paths, the time limit of a training, and arguments for the training script. |
+| `configs/refineconfig.yaml` | The loop (`iteration`, `num_eval`, `base_seed`) and the LLM (`model`, `sample`, `temperature`). |
+| `configs/taskconfig.yaml` | The task if you don't use `--task`. |
+
+## When a training fails
+
+| Result | What ARD does |
+|---|---|
+| The reward function failed (exit code 1) | Saves the error text. If all rewards of the iteration failed, the LLM gets the error text of one of them. |
+| Tech break: a problem with Docker, the GPU or the setup (exit code 2 or other) | Starts the training again, up to 3 times in total. The LLM is not told, because the reward is not the reason. |
+| `timeout_seconds` is over | Stops the training and continues with the next one. |
 
 ## Output
 
-Per execution, under `output_dir/<task>/<timestamp>/` (default
-`./runs/<task>/<timestamp>/`, e.g. `20260831-142300`). Re-running a task writes a
-new timestamped directory, so earlier runs are never overwritten:
+A run is saved in `runs/<task>/<timestamp>/`:
 
-- one directory per candidate, `<tag>/`, holding its `logs/` tree. The local backend writes here directly; the HPC backend copies the finished job's artifacts down from the NAS first. Either way, nothing is packed or re-downloaded once it lands.
-- per-run `training_record/training_summary.txt`, the scalar summary fed to the LLM.
-- console logs reporting each iteration's best candidate and its fitness.
+- `reward_history.json`: every reward with its code, status, fitness, error and feedback.
+- `run_state.json`: the state for `--resume`.
+- `<candidate>/`, for example `iter1_run_0/`: the logs and checkpoints of one training. The printed text is in `local_run.log`, and the summary for the LLM is in `training_record/training_summary.txt` of the rl_games run folder.
+
+The code of each candidate is in `runs/_codebases/`.
 
 ## Repository layout
 
 ```
-main.py                       CLI entry point and the refinement loop
-configs/
-  settings.yaml                runner backend (local/hpc), tasks_repo, output_dir
-  taskconfig.yaml               task id, env file, description, max_iterations
-  refineconfig.yaml             iterations, eval count, LLM agent settings
+main.py                      the command line and the Eureka loop
+configs/                     settings, see above
 src/
-  evaluation/                  builds and trains each candidate (local docker or
-                                HPC), stages per-candidate codebases, captures results
-  refinement/
-    llm_agent.py                EurekaAgent: proposes rewards, folds in feedback
-ARCHITECTURE.md               design notes: execution, injection, fitness isolation
+  reward_history.py          the record of every reward, saved as JSON
+  run_state.py               the state for --resume
+  refinement/                the LLM side: prompts and reward generation
+  evaluation/                trains and scores the rewards
+  vlm/                       test of a vision model that judges videos (not in the loop yet)
 ```
-
-## Notes
-
-- Training itself runs inside the per-job task container, not in this repo. ARD only needs the docker CLI (and, for the HPC backend, the `hpc-client`) plus TensorBoard to read results, so it installs nothing from the Isaac Lab / rl_games stack.
-- A failed candidate is recorded with its error and the loop continues with the others; nothing is auto-retried.

@@ -1,25 +1,14 @@
-# ARD task configuration
-# ----------------------
-# One registered ard-isaaclab-tasks task and the env file ARD edits.
+# The task if you run main.py without --task. With --task, ARD reads the same fields
+# from the task's ard_meta.yaml in tasks_repo.
 
-# Registered task ID (see `python scripts/list_envs.py` in ard-isaaclab-tasks).
 task: "Isaac-ARD-Cartpole-v0"
 
-# Env file (relative to settings.tasks_repo) whose `compute_reward` method is the
-# ARD edit target. The reward is spliced in via AST; `_get_rewards` (which calls
-# it and logs its components) and the fixed fitness_function logging are both
-# outside the spliced region and preserved automatically.
+# The file with the task's `compute_reward`, relative to tasks_repo.
 env_file: "source/ard_tasks/ard_tasks/tasks/direct/cartpole/cartpole_env.py"
 
-# Natural-language task goal, handed to the LLM reward designer.
+# The goal of the task, for the LLM.
 description: >
   Balance a pole upright on a cart by applying horizontal forces to the cart.
   Keep the pole as close to vertical and the cart as close to the track centre
   as possible, for as long as possible, without the pole falling past the
   vertical limit or the cart leaving its bounds.
-
-# To refine a different task without editing this file, use the task's registered
-# name directly — it resolves to that task's ard_meta.yaml inside settings.tasks_repo:
-#   python main.py --refine --task humanoid
-# List available task names with: python scripts/list_envs.py (in ard-isaaclab-tasks),
-# or look under source/ard_tasks/ard_tasks/tasks/direct/*/ard_meta.yaml.

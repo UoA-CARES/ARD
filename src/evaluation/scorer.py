@@ -1,13 +1,4 @@
-"""
-Fitness judgement for evaluated reward candidates.
-
-This is the "judge" half that was split out of the evaluator: given records the
-evaluator has already trained and captured, it reads the fixed ``fitness_function``
-metric from each one's TensorBoard log, writes it onto the record, and selects
-the batch winner. The evaluator stays responsible only for dispatch + capture;
-all metric reading and ranking lives here so the scoring policy can change
-(e.g. mean-over-seeds, multi-objective) without touching dispatch.
-"""
+"""Read the fitness of trained candidates from TensorBoard, and select the best one."""
 
 import os
 import logging
@@ -22,15 +13,9 @@ logger = logging.getLogger(__name__)
 
 
 class FitnessScorer:
-    """Reads the fitness metric from captured runs and ranks candidates."""
-
     def __init__(self, fitness_tag: str = config.FITNESS_METRIC):
-        # Matched on the final path segment so whatever scope rl_games/
-        # IsaacAlgoObserver prefixes it with (e.g. "Episode/fitness_function")
-        # still resolves. See `_resolve_tag` for why it is not looser than that.
         self.fitness_tag = fitness_tag
 
-    # ---------------------------------------------------------------- scoring
     def score(self, record) -> float:
         """Read fitness from ``record.tb_path``, store it on the record, return it."""
         fitness = self.read_fitness(record.tb_path) if record.tb_path else float("-inf")
@@ -66,13 +51,10 @@ class FitnessScorer:
             return float("-inf")
 
     def _resolve_tag(self, ea, wanted: str) -> Optional[str]:
-        """Resolve ``wanted`` to an actual scalar tag, by full tag or final segment.
+        """Find the full tag, for example "Episode/fitness_function".
 
-        The match is deliberately anchored to a whole path segment
-        ("Episode/fitness_function" resolves, "Episode/components_fitness_function" does
-        not). A looser ``endswith`` would let an LLM-named reward component shadow
-        the very metric the reward is scored on — the task layer already prefixes
-        components with ``components_``, and this is the other half of that guarantee.
+        The last part must match exactly. With ``endswith``, a reward component of the
+        LLM ("Episode/components_fitness_function") could be taken for the score.
         """
         keys = ea.scalars.Keys()
         if wanted in keys:
@@ -85,15 +67,11 @@ class FitnessScorer:
             return matches[0]
         return None
 
-    # ---------------------------------------------------------------- ranking
     @staticmethod
     def select_best(records: List):
-        """
-        Mark and return the highest-fitness record in ``records``.
+        """Return the record with the highest fitness (None if no record has one).
 
-        Considers only records with a finite fitness (i.e. successfully trained
-        and scored). Returns None if none qualify. Sets ``selected_best`` on the
-        winner and clears it on the rest of the batch.
+        Also sets ``selected_best`` on that record, and clears it on the others.
         """
         scored = [r for r in records if isfinite(r.fitness)]
         for r in records:
@@ -108,15 +86,9 @@ class FitnessScorer:
 
     @staticmethod
     def summarise(records: List) -> Tuple[List[float], float, float]:
-        """
-        Return ``(values, mean, std)`` over ``records`` — one reward's eval seeds.
+        """Return ``(values, mean, std)`` of the fitness over the eval seeds.
 
-        The mean is the score to report: a max over seeds would give the best
-        moment of the luckiest seed (each seed's fitness is already a max over
-        training events) and discard the variance the seeds were trained to
-        measure. Unscored records are left out rather than counted as -inf, so
-        ``len(values)`` says how many seeds actually ran. ``std`` is the sample
-        std (0.0 for a single seed).
+        Seeds without a fitness are left out, so ``len(values)`` is the number that worked.
         """
         values = [r.fitness for r in records if isfinite(r.fitness)]
         if not values:

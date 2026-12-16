@@ -1,23 +1,16 @@
 #!/usr/bin/env python3
 """
-Entry point for the ARD (Autonomous RL Designer) reward-refinement pipeline.
+ARD (Autonomous RL Designer) reward refinement, as in Eureka. In every iteration:
 
-Stage 2 — Automated reward refinement (Eureka-style):
-  1. An LLM proposes complete `compute_reward` methods for an ard-isaaclab-tasks env,
-     each returning (total_reward, reward_components).
-  2. Each candidate is spliced into a fresh copy of the task repo (AST injection)
-     and built + run as a local docker job (PPO / rl_games), one at a time.
-  3. Finished jobs are scored by the task's fixed `fitness_function` metric; the
-     best candidate is re-trained `num_eval` times to de-noise its score, its
-     checkpoint carried into the next iteration (warm-starting), and its
-     training summary fed back to the LLM for the next round.
+  1. The LLM writes a batch of `compute_reward` methods for the task.
+  2. Each one is trained with PPO, and scored by the task's `fitness_function`.
+  3. The best one and its training summary go back to the LLM.
 
-Usage:
-    export OPENROUTER_API_KEY=...            # LLM key
-    python main.py --refine                       # uses configs/taskconfig.yaml
-    python main.py --refine --task cartpole        # by dir name; or --task Isaac-ARD-Humanoid-v0
-    python main.py --refine --taskconfig configs/taskconfig.yaml \
-                   --settings configs/settings.yaml --refineconfig configs/refineconfig.yaml
+After the last iteration, the best reward of all iterations is trained again with
+several seeds. The mean fitness is the final score.
+
+    export OPENROUTER_API_KEY=...
+    python main.py --refine --task cartpole
 """
 
 import os
@@ -43,7 +36,6 @@ logger = logging.getLogger(__name__)
 
 
 def load_yaml_config(config_path):
-    """Safely load a YAML configuration file."""
     try:
         with open(config_path, "r") as f:
             config = yaml.safe_load(f)
@@ -58,17 +50,13 @@ def load_yaml_config(config_path):
 
 
 def resolve_task_config(task_name, tasks_repo):
-    """Resolve a task selector to its ard_meta.yaml path inside tasks_repo.
+    """Return the path of a task's ard_meta.yaml, which has the keys of taskconfig.yaml.
 
-    Each task directory under ``source/ard_tasks/ard_tasks/tasks/direct/<dir>/``
-    carries an ``ard_meta.yaml`` with the same keys as configs/taskconfig.yaml.
-    ``task_name`` may be either the directory name (e.g. ``locomotion``) or the
-    registered task ID (e.g. ``Isaac-ARD-Humanoid-v0``).
+    ``task_name`` is the folder name (``cartpole``) or the ID (``Isaac-ARD-Cartpole-v0``).
     """
     tasks_repo = os.path.abspath(os.path.expanduser(tasks_repo))
     direct_root = os.path.join(tasks_repo, "source/ard_tasks/ard_tasks/tasks/direct")
 
-    # Map both the directory name and the registered task ID to each meta file.
     by_dir, by_id = {}, {}
     for d in sorted(os.listdir(direct_root)):
         meta_path = os.path.join(direct_root, d, "ard_meta.yaml")
@@ -92,15 +80,8 @@ def resolve_task_config(task_name, tasks_repo):
 
 
 def run_refinement(settings, task_cfg, refine_cfg, resume_dir=None):
-    """Run the Eureka refinement loop for one task.
-
-    If ``resume_dir`` is given, continue the run stored there: finished
-    candidates are not retrained and completed iterations are not repeated.
-    """
+    """Run the Eureka loop for one task, or continue the run in ``resume_dir``."""
     tasks_repo = settings["tasks_repo"]
-    # Timestamped per-execution directory: re-running a task must not delete the
-    # previous execution's logs/checkpoints (each job rmtree's its own work_dir)
-    # nor overwrite its reward_history.json.
     output_dir = resume_dir or os.path.join(
         os.path.expanduser(settings.get("output_dir", "./runs")),
         task_cfg["task"],
@@ -130,16 +111,10 @@ def run_refinement(settings, task_cfg, refine_cfg, resume_dir=None):
     max_workers = min(agent.samples, int(refine_cfg.get("max_workers", agent.samples)))
     warm_start = bool(refine_cfg.get("warm_start", False))
 
-    # Checkpoint of the previous iteration's best candidate; None means cold
-    # start (always true for iteration 1, since there is no previous best yet).
-    warm_start_checkpoint = None
-
-    # The single source of truth: every candidate's generation -> evaluation ->
-    # judgement -> feedback lifecycle is recorded here, and it is thread-safe so
-    # the generation fan-out below can register records concurrently.
+    warm_start_checkpoint = None  # the best checkpoint of the previous iteration
     history = RewardHistory(output_dir=output_dir)
 
-    # Settings that must match between the original run and a resumed one.
+    # A resumed run must have the same settings as the original one.
     run_identity = {
         "task": task_cfg["task"],
         "base_seed": base_seed,
@@ -168,7 +143,6 @@ def run_refinement(settings, task_cfg, refine_cfg, resume_dir=None):
         )
 
     def _save_progress(completed):
-        """Persist history and run state. Called after each step so a crash loses little."""
         history.save_json()
         save_state(output_dir, {
             **run_identity,
@@ -184,21 +158,12 @@ def run_refinement(settings, task_cfg, refine_cfg, resume_dir=None):
     for i in range(completed_iterations + 1, iterations + 1):
         logger.info(f"=== Refinement iteration {i}/{iterations} ===")
 
-        # --- Generation phase: propose a batch of candidates -----------------
-        # func_gen is a network-bound LLM call, so fan the samples out across
-        # threads (the GIL is released during I/O). Threads only read
-        # agent.messages (mutated later by receive_feedback) and each registers
-        # its own record by index, so correctness no longer relies on ordering.
+        # --- 1. Ask the LLM for a batch of rewards ---
         def _generate(k):
             tag = f"iter{i}_run_{k}"
-            # Distinct seed per candidate so the batch explores varied reward
-            # designs instead of collapsing to one (identical prompts alone can
-            # return identical completions under provider-side determinism).
             gen_seed = base_seed + i * 1000 + k
-            # Resume: this candidate was already generated before the crash. Keep
-            # its code instead of paying for a new LLM call.
             if any(r.index == k for r in history.for_iteration(i, phase="run")):
-                return
+                return  # generated before a --resume
             try:
                 method, raw = agent.func_gen(agent.messages, seed=gen_seed)
                 history.new_record(
@@ -223,12 +188,10 @@ def run_refinement(settings, task_cfg, refine_cfg, resume_dir=None):
                 desc=f"iter {i}: generating rewards",
             ))
 
-        # Save the generated code now, before any training starts. Otherwise a
-        # crash before the first candidate finishes would lose it and cost new LLM calls.
         history.save_json()
         run_records = history.for_iteration(i, phase="run")
 
-        # --- Run phase: dispatch + capture (evaluator), then judge (scorer) --
+        # --- 2. Train them and select the best one ---
         logger.info(f"Evaluating {sum(r.has_method for r in run_records)} candidate(s)")
         if warm_start and warm_start_checkpoint:
             logger.info(f"Warm-starting from {warm_start_checkpoint}")
@@ -241,64 +204,26 @@ def run_refinement(settings, task_cfg, refine_cfg, resume_dir=None):
 
         if best is None:
             logger.error("No candidate trained successfully; requesting a rewrite")
-            # Show the LLM one failed candidate's code together with the reason that
-            # same candidate failed. Prefer a record that actually carries a reason:
-            # a candidate rejected at injection has a precise one ("must return a
-            # (total_reward, reward_components) pair"), which is exactly what a batch
-            # that all failed the same contract check needs to be told. Without it the
-            # next iteration repeats the mistake, and every remaining iteration with it.
-            seed_record = next(
-                (r for r in run_records if r.raw_response and r.eval_error), None
-            ) or next((r for r in run_records if r.raw_response), None)
-            failure_msg = seed_record.eval_error if seed_record else None
-            if failure_msg:
-                logger.error(f"Failure reported to the LLM: {failure_msg}")
-            feedback = agent.receive_feedback(
-                seed_record.raw_response if seed_record else "",
-                summary_path=None,
-                failure_msg=failure_msg,
-            )
-            if seed_record:
+            # Tell the LLM why one of them failed. A tech break is not the fault of the
+            # reward, so if there is nothing else, the LLM gets the same messages again.
+            failed = [r for r in run_records if r.raw_response and r.status != "tech_break"]
+            if failed:
+                # the first one with a known reason, otherwise the first one
+                seed_record = min(failed, key=lambda r: r.eval_error is None)
+                logger.error(f"Reporting the failure of {seed_record.tag} to the LLM")
+                feedback = agent.receive_feedback(
+                    seed_record.raw_response, failure_msg=seed_record.eval_error
+                )
                 history.update(seed_record, feedback_text=feedback)
             _save_progress(i)
             continue
 
         logger.info(f"Best candidate idx={best.index} fitness={best.fitness:.4f}")
 
-        # --- Eval phase: re-train the best reward num_eval times to score it --
-        # eval_records = [
-        #     history.new_record(
-        #         iteration=i, index=k, phase="eval", tag=f"iter{i}_eval_{k}",
-        #         seed=base_seed + k + 1, model=agent.model, temperature=agent.temperature,
-        #         reward_method=best.reward_method, raw_response=best.raw_response,
-        #         status=STATUS_GENERATED,
-        #     )
-        #     for k in range(num_eval)
-        # ]
-        # evaluator.evaluate(
-        #     eval_records,
-        #     checkpoint_path=warm_start_checkpoint if warm_start else None,
-        # )
-        # scorer.score_all(eval_records)
-        # best_eval = scorer.select_best(eval_records)
-        # best_eval = None
-        # winner = best_eval or best
-        # summary_path = winner.summary_path
-        # if best_eval:
-        #     logger.info(f"Eval fitness (best of {num_eval}): {best_eval.fitness:.4f}")
-
-        # Carry this iteration's winning checkpoint into the next iteration.
         if warm_start and best.checkpoint_path:
             warm_start_checkpoint = best.checkpoint_path
 
-        # --- Feedback phase: fold the outcome back into the conversation -----
-        # The summary must come from the run that was scored: the LLM is shown
-        # its own code next to that same run's numbers. Pairing the code with a
-        # different training run (a re-train on another seed) would describe two
-        # different trajectories and make the reflection misleading.
-        # Today only the winner is fed back; because the history retains every
-        # candidate with its summary, feeding the whole batch back later is just
-        # a different read of `run_records` — no structural change needed.
+        # --- 3. Give the best one and its training summary back to the LLM ---
         feedback = agent.receive_feedback(
             best.raw_response, summary_path=best.summary_path
         )
@@ -307,12 +232,7 @@ def run_refinement(settings, task_cfg, refine_cfg, resume_dir=None):
 
     logger.info("Refinement loop complete")
 
-    # --- Eval phase: score the run's best reward over num_eval seeds ---------
-    # Once, after the search, on the best candidate of *all* iterations. Running
-    # it per iteration would spend the multi-seed budget re-training local bests
-    # that a later iteration discards, and still leave the final winner scored by
-    # a single seed. `select_best` over every run record marks that winner (and
-    # only it) as `selected_best` in the history.
+    # --- Final score: train the best reward of all iterations with num_eval seeds ---
     best = scorer.select_best([r for r in history.all() if r.phase == "run"])
     if best is None:
         logger.error("No candidate trained successfully in any iteration; skipping eval")
@@ -322,8 +242,7 @@ def run_refinement(settings, task_cfg, refine_cfg, resume_dir=None):
         f"=== Eval phase: re-training {best.tag} (fitness {best.fitness:.4f}) "
         f"on {num_eval} seed(s) ==="
     )
-    # On resume, reuse eval records from the previous run (matched by tag) so the
-    # evaluator skips the ones that already finished.
+    # After a --resume, some of them can already exist.
     existing_eval = {r.tag: r for r in history.for_iteration(best.iteration, phase="eval")}
     eval_records = [
         existing_eval.get(f"{best.tag}_eval_{k}") or history.new_record(
@@ -346,14 +265,9 @@ def run_refinement(settings, task_cfg, refine_cfg, resume_dir=None):
     history.save_json()
     return history
 
-def build_parser(add_help=True):
-    """The command line.
 
-    Factored out of main() so scripts/run_seeds.py can reuse this exact flag set
-    (as a `parents=` parser, hence `add_help`) and forward every one of these
-    flags to each per-seed main.py call — a new flag added here is picked up by
-    the sweep driver with no change on its side.
-    """
+def build_parser(add_help=True):
+    """Separate from main(), so that a multi-seed script can use the same arguments."""
     parser = argparse.ArgumentParser(
         description="ARD reward-refinement pipeline", add_help=add_help
     )
@@ -369,13 +283,17 @@ def build_parser(add_help=True):
     parser.add_argument("--refineconfig", type=str, default="configs/refineconfig.yaml",
                         help="Path to refinement configuration YAML")
     parser.add_argument("--warm-start", action="store_true",
-                        help="Resume each iteration from the previous iteration's "
-                             "de-noised winner instead of random weights (default: "
-                             "false, or refineconfig.yaml's warm_start).")
+                        help="Start each training from the best checkpoint of the previous "
+                             "iteration (default: refineconfig.yaml's warm_start).")
     parser.add_argument("--resume", type=str, default=None, metavar="RUN_DIR",
                         help="Continue an interrupted refinement run stored in RUN_DIR "
                              "(e.g. runs/<task>/<timestamp>). Finished candidates are "
                              "not retrained.")
+    return parser
+
+
+def main():
+    parser = build_parser()
     args = parser.parse_args()
 
     settings = load_yaml_config(args.settings)

@@ -1,0 +1,4 @@
+ Now I just updated the ard_isaaclab_task part, local training, docker training ,and hpc training all have new layout. so we would better shrink
+  the ARD codebase at first, delete all unnessasry wordy commit, delete hpc support at first because we current have already change the logic of the hpc run, to let it
+  align with normal local run, we will add the hpc support back after cleaning. dont touch vlm folder as that is not my responsiblity, keep the code strucuture simple
+  and clear. and the baseline running logic still aligned with Eureka. be casuious on touching hpc cuz I dont want to make trouble.

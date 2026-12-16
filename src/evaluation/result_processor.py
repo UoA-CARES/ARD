@@ -1,21 +1,8 @@
 """
-Artifact capture for local training jobs.
+Find the logs of a training, and write the summary that the LLM gets as feedback.
 
-Each finished job leaves its ``logs/`` tree in its own ``work_dir`` (the ``/work``
-mount), produced by ``scripts/train.py`` (rl_games), i.e.
-``logs/rl_games/<config>/<run>/summaries/events.out.tfevents.*`` plus params and
-checkpoints. This module's job is strictly **capture**: locate the TensorBoard
-event file under that dir and write a human-readable scalar summary (used as LLM
-feedback). Nothing is packed or unpacked — the logs are read where they landed.
-
-The summary is a *selection*, not a dump: only the env's own ``Episode/`` scalars
-(reward components, the aggregate, the fitness metric) and a short allowlist of
-rl_games training scalars are reported. See :meth:`ResultProcessor.group_tags`.
-
-It deliberately does **not** read the fitness metric or pick a winner — that
-judgement lives in :mod:`src.evaluation.scorer`. Keeping capture and judgement
-apart lets the evaluator be responsible only for "run it and collect the
-output", while scoring is a separate, swappable step.
+rl_games saves them in ``logs/rl_games/<config>/<run>/``: the TensorBoard file in
+``summaries/`` and the checkpoints in ``nn/``.
 """
 
 import os
@@ -33,7 +20,7 @@ logger = logging.getLogger(__name__)
 
 
 def load_accumulator(tb_file: str):
-    """Load a TensorBoard event file into an EventAccumulator (shared helper)."""
+    """Load a TensorBoard file."""
     ea = event_accumulator.EventAccumulator(
         tb_file, size_guidance=config.TENSORBOARD_SIZE_GUIDANCE
     )
@@ -43,26 +30,21 @@ def load_accumulator(tb_file: str):
 
 @dataclass
 class CapturedArtifacts:
-    """Paths captured from a finished job's logs (no metric judgement)."""
-    log_path: str            # rl_games run directory (holds summaries/, params/, nn/)
-    tb_path: str             # path to the TensorBoard event file
-    summary_path: str        # path to the generated training_summary.txt
-    checkpoint_path: Optional[str] = None  # latest rl_games policy checkpoint (nn/*.pth)
+    log_path: str            # rl_games run folder
+    tb_path: str             # TensorBoard file
+    summary_path: str        # summary for the LLM
+    checkpoint_path: Optional[str] = None
 
 
 class ResultProcessor:
-    """Reads a job's in-place logs and writes the scalar summary used for feedback."""
-
-    # ---------------------------------------------------------------- locate
     @staticmethod
     def find_event_file(root: str) -> Optional[str]:
-        """Find the TensorBoard event file under ``root`` (prefers a summaries/ dir)."""
+        """Find the TensorBoard file: first in a summaries/ folder, then the largest one."""
         candidates = glob.glob(
             os.path.join(root, "**", "events.out.tfevents.*"), recursive=True
         )
         if not candidates:
             return None
-        # Prefer files inside a 'summaries' directory, then the largest file.
         candidates.sort(
             key=lambda p: ("summaries" in p.split(os.sep), os.path.getsize(p)),
             reverse=True,
@@ -71,17 +53,10 @@ class ResultProcessor:
 
     @staticmethod
     def find_checkpoint(run_dir: str) -> Optional[str]:
-        """Find the checkpoint under ``run_dir/nn`` to warm-start from.
+        """Find the checkpoint for a warm start.
 
-        rl_games writes two kinds of file here: periodic ``last_<name>_ep_<N>_
-        rew_<R>.pth`` snapshots (including a final one when training ends), and
-        a single plain ``<name>.pth`` that it only overwrites when a *new* best
-        reward is reached (once training has run past ``save_best_after`` in the
-        task's ``rl_games_ppo_cfg.yaml``). Training reward isn't monotonic, so
-        the final periodic snapshot can score worse than an earlier peak — the
-        plain best-reward file is what warm-starting should resume from. A run
-        too short to ever clear ``save_best_after`` won't have one, so fall back
-        to the newest periodic snapshot in that case.
+        rl_games keeps the best policy in ``<name>.pth``. If a short training does not have
+        it yet, take the newest ``last_<name>_ep_<N>_rew_<R>.pth``.
         """
         candidates = glob.glob(os.path.join(run_dir, "nn", "*.pth"))
         if not candidates:
@@ -91,14 +66,8 @@ class ResultProcessor:
             return max(best, key=os.path.getmtime)
         return max(candidates, key=os.path.getmtime)
 
-    # --------------------------------------------------------------- capture
     def capture(self, work_dir: str) -> Optional[CapturedArtifacts]:
-        """
-        Locate the job's logs under ``work_dir`` and write their scalar summary.
-
-        Returns the captured paths, or None if no usable TensorBoard logs are
-        found. Does not read fitness — see :mod:`src.evaluation.scorer`.
-        """
+        """Find the logs in ``work_dir`` and write the summary. None if there are no logs."""
         tb_path = self.find_event_file(work_dir)
         if not tb_path:
             logger.error(f"No TensorBoard event file under {work_dir}")
@@ -120,22 +89,11 @@ class ResultProcessor:
         logger.info(f"Captured artifacts: {run_dir}")
         return captured
 
-    # ------------------------------------------------------------- TB summary
     @staticmethod
     def group_tags(scalar_tags):
-        """Select and split TensorBoard scalar tags into (reward, evaluation, training).
+        """Split the tags for the LLM into (reward, evaluation, training).
 
-        Two things happen here. First, **selection**: rl_games writes ~30 scalars per
-        run, most of them optimiser internals a reward designer cannot act on, plus
-        ``/step`` and ``/time`` duplicates of metrics already reported per iteration.
-        Only the ``Episode/`` scope (everything the env itself logs) and the four
-        rl_games tags in ``config.SUMMARY_TAG_ALLOWLIST`` are kept; the rest never
-        reach the prompt. Second, **grouping**: the reward's own components are
-        reported first, under their own heading, so the LLM reads what it wrote
-        instead of hunting for it among training diagnostics.
-
-        ``components_total`` is placed first in the reward group: the feedback prompt
-        asks the LLM to compare each component's magnitude against the aggregate.
+        The other tags of rl_games are left out, see ``config.SUMMARY_TAG_ALLOWLIST``.
         """
         reward, evaluation, training = [], [], []
         for tag in scalar_tags:
@@ -149,19 +107,14 @@ class ResultProcessor:
                 evaluation.append(tag)
             else:
                 training.append(tag)
+        # The total comes first, because the LLM compares the components with it.
         reward.sort(key=lambda t: (t.split("/")[-1] != config.REWARD_TOTAL_METRIC, t))
-        # Report the allowlisted rl_games tags in the order they are declared, so the
-        # summary reads the same way for every run.
         order = {t: i for i, t in enumerate(config.SUMMARY_TAG_ALLOWLIST)}
         training.sort(key=lambda t: (order.get(t, len(order)), t))
         return reward, evaluation, training
 
     def summarise_tensorboard(self, event_file_path: str, output_txt_path: str):
-        """Write a human-readable summary of the selected scalars, for LLM feedback.
-
-        Not every scalar in the event file: see :meth:`group_tags` for what is kept
-        and why.
-        """
+        """Write the summary for the LLM."""
         try:
             acc = load_accumulator(event_file_path)
             reward, evaluation, training = self.group_tags(acc.Tags()["scalars"])
@@ -197,7 +150,7 @@ class ResultProcessor:
             logger.error(f"Error summarizing TensorBoard file: {e}")
 
     def _summarise_tag(self, acc, tag: str) -> list:
-        """Render one scalar's statistics and trend as summary lines."""
+        """Return the statistics and the trend of one scalar, as lines of text."""
         values = np.array([e.value for e in acc.Scalars(tag)])
         if len(values) == 0:
             return []
