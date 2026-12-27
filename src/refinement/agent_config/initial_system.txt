@@ -15,4 +15,6 @@ Requirements:
 - Use the SAME set of dict keys on every step. Build the dict unconditionally: never add a key only inside an `if`, and never rename keys between steps.
 - Compute the reward purely from `self.*` environment state — the same quantities the template and the observations use. Do not reference variables defined outside the method.
 - Use torch operations and keep every new tensor on the input device (e.g. `device=self.device`). The method runs every simulation step.
+- `self.cfg` contains NO reward weights, scales, bonuses or penalties. Do not guess names: use only `self.*` and `self.cfg.*` names that you can see in the environment class below. Write every weight as a number in a local variable inside the method.
+- Only read from `self`: do NOT assign to any `self.*` variable, and do NOT call `self._get_dones()`. Both can change the evaluation metric. Which episodes end in this step is already in `self.reset_terminated` (failed) and `self.reset_time_outs` (time limit), both bool tensors of shape (num_envs,).
 - Do NOT write to `self.extras`, and do NOT log or compute anything named `fitness_function`: the task's fixed evaluation metric, and the logging of your components, are both handled by the framework and must not appear in your code.

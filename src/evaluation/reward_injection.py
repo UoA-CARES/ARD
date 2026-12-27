@@ -12,6 +12,8 @@ from typing import Optional
 from . import config
 
 REWARD_METHOD = config.REWARD_METHOD_NAME
+# These methods of the tasks compute fitness_function.
+SCORE_METHODS = ("_get_dones", "_update_success_metrics", "_log_fitness")
 
 
 class RewardInjectionError(ValueError):
@@ -65,7 +67,32 @@ def _parse_reward_method(designed_src: str) -> ast.FunctionDef:
     func.name = REWARD_METHOD
     func.decorator_list = []
     _check_returns_pair(func)
+    _check_only_reads(func)
     return func
+
+
+def _check_only_reads(func: ast.FunctionDef) -> None:
+    """Reject a reward that changes the task, because this can also change its score.
+
+    For example, MASA counts the hold time twice if the reward calls ``_get_dones()``
+    or writes to ``self.hold_steps``.
+    """
+    for node in ast.walk(func):
+        if isinstance(node, ast.Attribute) and node.attr in SCORE_METHODS:
+            raise RewardInjectionError(
+                f"Proposed reward uses {node.attr}() at line {node.lineno}, which also changes "
+                "the evaluation metric; read self.reset_terminated and self.reset_time_outs "
+                "to know which episodes end in this step"
+            )
+        if isinstance(node, (ast.Attribute, ast.Subscript)) and isinstance(node.ctx, ast.Store):
+            target = node
+            while isinstance(target, (ast.Attribute, ast.Subscript)):
+                target = target.value
+            if isinstance(target, ast.Name) and target.id == "self":
+                raise RewardInjectionError(
+                    f"Proposed reward writes to {ast.unparse(node)} at line {node.lineno}; "
+                    "it must only read from self"
+                )
 
 
 def _check_returns_pair(func: ast.FunctionDef) -> None:
