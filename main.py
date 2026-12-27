@@ -74,6 +74,7 @@ def run_refinement(task_cfg, refine_cfg, resume_dir=None):
         reward_template=evaluator.get_reward_template(),
         env_source=evaluator.get_env_source(),
         agent_config=refine_cfg.get("agent", {}),
+        name_map=task_cfg.get("name_map"),
     )
 
     iterations = int(refine_cfg.get("iteration", 1))

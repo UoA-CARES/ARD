@@ -6,6 +6,7 @@ components (in ``_get_rewards``) or the ``fitness_function`` score (in ``_get_do
 """
 
 import ast
+import re
 import textwrap
 from typing import Optional
 
@@ -71,12 +72,25 @@ def _parse_reward_method(designed_src: str) -> ast.FunctionDef:
     return func
 
 
+def _runs_once(node: ast.If) -> list:
+    """The writes of ``if not hasattr(self, "x"): self.x = ...``, a block that runs at most once in a training."""
+    tested = set()
+    for test in node.test.values if isinstance(node.test, ast.BoolOp) else [node.test]:
+        match = re.fullmatch(r"not hasattr\(self, '(\w+)'\)", ast.unparse(test))
+        if not match:
+            return []
+        tested.add(f"self.{match.group(1)}")
+    writes = [t for n in node.body if isinstance(n, ast.Assign) for t in n.targets]
+    return writes if tested <= {ast.unparse(t) for t in writes} else []
+
+
 def _check_only_reads(func: ast.FunctionDef) -> None:
     """Reject a reward that changes the task, because this can also change its score.
 
     For example, MASA counts the hold time twice if the reward calls ``_get_dones()``
     or writes to ``self.hold_steps``.
     """
+    harmless = {id(t) for n in ast.walk(func) if isinstance(n, ast.If) for t in _runs_once(n)}
     for node in ast.walk(func):
         if isinstance(node, ast.Attribute) and node.attr in SCORE_METHODS:
             raise RewardInjectionError(
@@ -84,7 +98,7 @@ def _check_only_reads(func: ast.FunctionDef) -> None:
                 "the evaluation metric; read self.reset_terminated and self.reset_time_outs "
                 "to know which episodes end in this step"
             )
-        if isinstance(node, (ast.Attribute, ast.Subscript)) and isinstance(node.ctx, ast.Store):
+        if isinstance(node, (ast.Attribute, ast.Subscript)) and isinstance(node.ctx, ast.Store) and id(node) not in harmless:
             target = node
             while isinstance(target, (ast.Attribute, ast.Subscript)):
                 target = target.value

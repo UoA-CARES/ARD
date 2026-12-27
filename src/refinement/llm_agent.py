@@ -31,6 +31,7 @@ class EurekaAgent:
         reward_template: The task's original ``compute_reward`` method.
         env_source: The task's full env file.
         agent_config: The ``agent`` block of configs/refineconfig.yaml.
+        name_map: Which index is which part of the robot (``name_map`` in ard_meta.yaml).
     """
 
     def __init__(
@@ -39,7 +40,9 @@ class EurekaAgent:
         reward_template: str,
         env_source: str,
         agent_config: dict,
+        name_map: str = None,
     ):
+        self.name_map = name_map
         self.prompts = load_prompts()
         self.task_description = task_description
         self.reward_template = reward_template
@@ -69,6 +72,7 @@ class EurekaAgent:
         )
         user_content = self.prompts["initial_user"].format(
             task_obs_code_string=self.env_source,
+            name_map=f"Facts about the robot:\n\n{self.name_map.strip()}\n\n" if self.name_map else "",
             task_description=self.task_description,
         )
         return [
