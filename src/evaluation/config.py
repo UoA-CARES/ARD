@@ -29,6 +29,12 @@ DEFAULT_TRAINING_TIMEOUT = 36000
 # How often a training is started in total, if it ends with a tech break each time.
 MAX_TRAINING_ATTEMPTS = 3
 
+# Default number of HPC jobs at the same time.
+DEFAULT_HPC_JOBS = 16
+
+# Seconds to wait after a problem with the HPC, the NAS or the network, before the next attempt.
+HPC_RETRY_PAUSE = 300
+
 # 0 = load all entries of a TensorBoard file.
 TENSORBOARD_SIZE_GUIDANCE = {
     _ea.COMPRESSED_HISTOGRAMS: 0,

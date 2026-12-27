@@ -1,8 +1,29 @@
+# Path of your ard-isaaclab-tasks checkout, and the ard_meta.yaml of the task in it.
+tasks_repo: "/home/lee/code/simulation_improving/ard-isaaclab-tasks"
+ard_meta: "source/ard_tasks/ard_tasks/tasks/direct/cartpole/ard_meta.yaml"
+
 # The Eureka loop. Trainings per task = iteration * agent.sample + num_eval
 iteration: 5
 num_eval: 5        # seeds for the final score of the best reward
 base_seed: 42      # the final seeds are base_seed + 1, + 2, ...
 max_workers: 48    # LLM calls at the same time
+
+# A run is saved in <output_dir>/<task>/<timestamp>/, with one folder for each candidate.
+output_dir: "./runs"
+
+# The code of each candidate: a copy of tasks_repo with its reward. Nothing deletes it.
+build_root: "./runs/_codebases"
+
+# Each candidate is trained with a script of tasks_repo:
+#   local: scripts/docker_train.py, on this machine, one at a time
+#   hpc:   scripts/hpc_train.py, on the CARES HPC, up to hpc_jobs at a time
+runner:
+  backend: local
+  hpc_jobs: 16                # at most 50, the HPC limit for one user (waiting jobs count too)
+  timeout_seconds: 72000      # stop a training after this time (HPC: at most 86400, the queue does not count)
+  # max_iterations: 100      # training epochs (default: the setting of the task)
+  # num_envs: 2048           # parallel environments (default: the setting of the task)
+  # extra_args: "--track --wandb-entity my-team"   # other arguments of train.py
 
 # The LLM that writes the rewards
 agent:

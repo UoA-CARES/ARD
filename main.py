@@ -9,8 +9,10 @@ ARD (Autonomous RL Designer) reward refinement, as in Eureka. In every iteration
 After the last iteration, the best reward of all iterations is trained again with
 several seeds. The mean fitness is the final score.
 
+The task and all settings are in configs/refineconfig.yaml.
+
     export OPENROUTER_API_KEY=...
-    python main.py --refine --task cartpole
+    python main.py
 """
 
 import os
@@ -49,52 +51,21 @@ def load_yaml_config(config_path):
         raise
 
 
-def resolve_task_config(task_name, tasks_repo):
-    """Return the path of a task's ard_meta.yaml, which has the keys of taskconfig.yaml.
-
-    ``task_name`` is the folder name (``cartpole``) or the ID (``Isaac-ARD-Cartpole-v0``).
-    """
-    tasks_repo = os.path.abspath(os.path.expanduser(tasks_repo))
-    direct_root = os.path.join(tasks_repo, "source/ard_tasks/ard_tasks/tasks/direct")
-
-    by_dir, by_id = {}, {}
-    for d in sorted(os.listdir(direct_root)):
-        meta_path = os.path.join(direct_root, d, "ard_meta.yaml")
-        if not os.path.isfile(meta_path):
-            continue
-        task_id = (yaml.safe_load(open(meta_path)) or {}).get("task")
-        by_dir[d] = meta_path
-        if task_id:
-            by_id[task_id] = (d, meta_path)
-
-    if task_name in by_dir:
-        return by_dir[task_name]
-    if task_name in by_id:
-        return by_id[task_name][1]
-
-    available = ", ".join(f"{d} ({tid})" for tid, (d, _) in sorted(by_id.items())) or "(none)"
-    raise FileNotFoundError(
-        f"No ard_meta.yaml for task '{task_name}' in {direct_root}. "
-        f"Available: {available}"
-    )
-
-
-def run_refinement(settings, task_cfg, refine_cfg, resume_dir=None):
+def run_refinement(task_cfg, refine_cfg, resume_dir=None):
     """Run the Eureka loop for one task, or continue the run in ``resume_dir``."""
-    tasks_repo = settings["tasks_repo"]
     output_dir = resume_dir or os.path.join(
-        os.path.expanduser(settings.get("output_dir", "./runs")),
+        os.path.expanduser(refine_cfg.get("output_dir", "./runs")),
         task_cfg["task"],
         datetime.now().strftime("%Y%m%d-%H%M%S"),
     )
 
     evaluator = RewardEvaluator(
-        tasks_repo=tasks_repo,
+        tasks_repo=refine_cfg["tasks_repo"],
         env_file_rel=task_cfg["env_file"],
         task=task_cfg["task"],
-        runner=settings["runner"],
+        runner=refine_cfg["runner"],
         output_dir=output_dir,
-        build_root=settings.get("build_root"),
+        build_root=refine_cfg.get("build_root"),
     )
     scorer = FitnessScorer()
 
@@ -117,12 +88,15 @@ def run_refinement(settings, task_cfg, refine_cfg, resume_dir=None):
         "task": task_cfg["task"],
         "base_seed": base_seed,
         "sample": agent.samples,
+        "backend": refine_cfg["runner"].get("backend", "local"),
+        "max_iterations": evaluator.max_iterations,
+        "num_envs": evaluator.num_envs,
     }
     completed_iterations = 0
     if resume_dir:
         state = load_state(resume_dir)
         for key, value in run_identity.items():
-            if state.get(key) != value:
+            if state.get(key, value) != value:  # older runs did not save all of them
                 raise ValueError(
                     f"Cannot resume {resume_dir}: '{key}' is {value!r} now but was "
                     f"{state.get(key)!r} in the original run"
@@ -186,6 +160,8 @@ def run_refinement(settings, task_cfg, refine_cfg, resume_dir=None):
         # --- 2. Train them and select the best one ---
         logger.info(f"Evaluating {sum(r.has_method for r in run_records)} candidate(s)")
         evaluator.evaluate(run_records)
+        
+        # --- 3. Give the best one and its training summary back to the LLM ---
         scorer.score_all(run_records)
         best = scorer.select_best(run_records)
 
@@ -207,7 +183,6 @@ def run_refinement(settings, task_cfg, refine_cfg, resume_dir=None):
 
         logger.info(f"Best candidate idx={best.index} fitness={best.fitness:.4f}")
 
-        # --- 3. Give the best one and its training summary back to the LLM ---
         feedback = agent.receive_feedback(
             best.raw_response, summary_path=best.summary_path
         )
@@ -253,19 +228,8 @@ def run_refinement(settings, task_cfg, refine_cfg, resume_dir=None):
 def build_parser(add_help=True):
     """Separate from main(), so that a multi-seed script can use the same arguments."""
     parser = argparse.ArgumentParser(
-        description="ARD reward-refinement pipeline", add_help=add_help
+        description="ARD reward-refinement pipeline", add_help=add_help, allow_abbrev=False
     )
-    parser.add_argument("--refine", action="store_true",
-                        help="Run LLM-based reward-function refinement")
-    parser.add_argument("--settings", type=str, default="configs/settings.yaml",
-                        help="Path to settings YAML")
-    parser.add_argument("--task", type=str, default=None,
-                        help="Registered task name (resolves its ard_meta.yaml in "
-                             "settings.tasks_repo). Takes precedence over --taskconfig.")
-    parser.add_argument("--taskconfig", type=str, default="configs/taskconfig.yaml",
-                        help="Path to task configuration YAML (used if --task is omitted)")
-    parser.add_argument("--refineconfig", type=str, default="configs/refineconfig.yaml",
-                        help="Path to refinement configuration YAML")
     parser.add_argument("--resume", type=str, default=None, metavar="RUN_DIR",
                         help="Continue an interrupted refinement run stored in RUN_DIR "
                              "(e.g. runs/<task>/<timestamp>). Finished candidates are "
@@ -277,18 +241,10 @@ def main():
     parser = build_parser()
     args = parser.parse_args()
 
-    settings = load_yaml_config(args.settings)
-    if args.task:
-        taskconfig_path = resolve_task_config(args.task, settings["tasks_repo"])
-    else:
-        taskconfig_path = args.taskconfig
-    task_cfg = load_yaml_config(taskconfig_path)
-
-    if args.refine:
-        refine_cfg = load_yaml_config(args.refineconfig)
-        run_refinement(settings, task_cfg, refine_cfg, resume_dir=args.resume)
-    else:
-        parser.print_help()
+    refine_cfg = load_yaml_config("configs/refineconfig.yaml")
+    tasks_repo = os.path.expanduser(refine_cfg["tasks_repo"])
+    task_cfg = load_yaml_config(os.path.join(tasks_repo, refine_cfg["ard_meta"]))
+    run_refinement(task_cfg, refine_cfg, resume_dir=args.resume)
 
 
 if __name__ == "__main__":

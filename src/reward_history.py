@@ -21,7 +21,7 @@ STATUS_GENERATED = "generated"         # the LLM wrote a valid compute_reward
 STATUS_GEN_FAILED = "gen_failed"       # the LLM wrote no valid compute_reward
 STATUS_BUILD_FAILED = "build_failed"   # the reward can't be put into the env file
 STATUS_NO_METRICS = "no_metrics"       # trained, but there are no TensorBoard logs
-# The other values come from local_runner.RunResult, for example "succeeded".
+# The other values come from runner.RunResult, for example "succeeded".
 
 
 @dataclass
@@ -131,14 +131,14 @@ class RewardHistory:
             if not self.output_dir:
                 return None
             path = os.path.join(self.output_dir, "reward_history.json")
-        with self._lock:
-            payload = [r.to_dict() for r in self._records]
         os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
         # Write, then rename: a crash must not leave half a file, because --resume needs it.
         tmp_path = path + ".tmp"
-        with open(tmp_path, "w") as fh:
-            json.dump(payload, fh, indent=2)
-        os.replace(tmp_path, path)
+        with self._lock:  # also for the file, because HPC trainings can end at the same time
+            payload = [r.to_dict() for r in self._records]
+            with open(tmp_path, "w") as fh:
+                json.dump(payload, fh, indent=2)
+            os.replace(tmp_path, path)
         logger.info(f"Reward history written to {path} ({len(payload)} records)")
         return path
 
